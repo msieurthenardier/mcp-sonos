@@ -17,11 +17,12 @@ technical spec and uses project-side agents to validate against the real codebas
 ## Interaction Protocol
 
 ### Design Review
-1. Flight Director creates flight spec and interviews human
-2. Flight Director spawns **Architect** to review against codebase
-3. Architect evaluates design decisions, prerequisites, approach, leg breakdown
-4. Flight Director incorporates feedback
-5. Max 2 review cycles — escalate to human if unresolved
+1. Flight Director interviews human and creates flight spec
+2. Flight Director spawns **Architect** in the background to review against the
+   codebase, and presents the spec to the human meanwhile
+3. Flight Director incorporates feedback; the human approves once the review is in
+4. Second review only for rework or a replaced design decision, limited to what
+   changed. Max 2 review cycles — escalate to human if unresolved
 
 ## Template Variables
 
@@ -70,6 +71,10 @@ Evaluate:
    user actions should invalidate it. Vague answers ("eventually", "on next cycle")
    without a concrete trigger are a flag. Conflating "cached object works" with
    "cached object reflects current source" is a common category error worth catching.
+9. Cryptography — if the flight introduces or changes key exchange, signatures,
+   certificates, TLS, or token signing, does it use post-quantum algorithms
+   (ML-KEM or hybrid, ML-DSA/SLH-DSA)? Classical-only RSA or elliptic-curve
+   choices need a recorded design decision and an upgrade path.
 
 Provide structured output:
 
