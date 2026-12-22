@@ -842,10 +842,9 @@ class PlaylistManager:
         callers should pass the UID of the speaker the agent originally named,
         not the coordinator's UID.
 
-        Check-then-act race: benign.  Tool calls are serialised at the MCP
-        transport layer (single-threaded from the controller's perspective), so
-        the session state cannot change between this check and the subsequent
-        action within the same tool call.
+        Check-then-act race: tool calls can run concurrently (each on its own
+        worker thread), so the session state can change between this check and
+        the caller's subsequent action.  Nothing guards that window yet.
         """
         with self._lock:
             sess = self._sessions.get(speaker_uid)

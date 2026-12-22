@@ -1,0 +1,71 @@
+# Sonos MCP service behind Caddy, which terminates HTTPS. See README.md.
+name: mcp-sonos
+
+services:
+  sonos:
+    build:
+      context: .
+      args:
+        UID: "${SERVICE_UID:-1000}"
+    user: "${SERVICE_UID:-1000}"
+    init: true
+    restart: unless-stopped
+    environment:
+      # Required: the address speakers and clients use to reach this machine.
+      - HOST_IP=${HOST_IP:?set HOST_IP to the LAN IP of this machine (in .env)}
+      # Fixed: these must match the ports and mounts in this file.
+      - MCP_HOST=0.0.0.0
+      - MCP_PORT=9100
+      - MCP_TOKEN_FILE=/run/mcp-sonos/token
+      - AUDIO_PORT=8765
+      - AUDIO_MEDIA_ROOT=/media
+      - PIPER_DATA_DIR=/data/voices
+      # Optional: passed through only when set (keep the name-only form; an
+      # empty value is not the same as unset).
+      - SONOS_IPS
+      - SONOS_SCAN_NETWORKS
+      - PIPER_VOICE
+      - PLAY_URL_RESUME_TIMEOUT_SECONDS
+      - EXTRACT_FETCH_TIMEOUT_SECONDS
+    ports:
+      # Audio host: speakers fetch speech and staged files from here.
+      - "8765:8765"
+    volumes:
+      # Folders, not single files: Docker Desktop loses single-file mounts
+      # when the file is replaced.
+      - ./secrets:/run/mcp-sonos:ro
+      - ${MEDIA_DIR:-./media}:/media:ro
+      - voices:/data/voices
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:9100/healthz', timeout=3)
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 2s
+
+  caddy:
+    image: caddy:2.11-alpine
+    restart: unless-stopped
+    depends_on:
+      sonos:
+        condition: service_healthy
+    environment:
+      - HOST_IP=${HOST_IP:?set HOST_IP to the LAN IP of this machine (in .env)}
+    ports:
+      - "8443:8443"
+    volumes:
+      - ./caddy:/etc/caddy:ro
+      # Holds the certificate authority. Deleting it creates a new one, and
+      # every client must then trust the new root certificate.
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  voices:
+  caddy_data:
+  caddy_config:

@@ -9,6 +9,9 @@ Designed to drop into an agentic system (Claude Code, custom agents,
 Home Assistant, anything that speaks MCP) so the agent can play your
 own music and speak on your speakers.
 
+It runs as an always-on service: a container on a machine on your LAN that
+serves MCP over HTTPS, protected by an access token.
+
 ## What it does
 
 MCP tools, grouped by area:
@@ -51,24 +54,170 @@ current coordinator, so naming any member of the group `playlist_play`
 formed works, not just the coordinator it returned.
 
 `playlist_play` uses **two engines** depending on URL type: all-external
-URLs → native Sonos queue (survives MCP restart/reap, speaker advances
+URLs → native Sonos queue (survives a server restart, speaker advances
 independently); any MCP-hosted or local-file URL → in-process worker
 thread. The response includes an `engine` key (`native_queue` or
 `worker`) so the agent knows which path is active.
 
 ## Install & run
 
-### With `uvx` (zero install, recommended)
+The server speaks MCP over Streamable HTTP. The supported deployment is the
+Docker Compose stack in this repo: the server, plus [Caddy](https://caddyserver.com/)
+in front of it terminating HTTPS with its own private certificate authority.
+There is no stdio transport. The examples use `192.168.1.50` as the LAN
+address of the machine running the stack.
+
+| port | what | who connects |
+|---|---|---|
+| 8443 | HTTPS, MCP endpoint at `/mcp` (every other path is 404) | MCP clients |
+| 8765 | plain HTTP audio host (speech and `play_file` content) | speakers |
+
+### Prerequisites
+
+- Docker with Compose, on Docker Engine 25 or later (or a Docker Desktop that
+  ships it), and `openssl`.
+- A machine on the same LAN as the speakers, with a **fixed IP address**
+  (reserve it in your router). Speakers, clients, and the certificate all
+  use it.
+- Inbound TCP 8443 and 8765 allowed from your LAN (see
+  [Network requirements](#network-requirements)).
+- Internet access for the image build and the first voice download (~60 MB).
+
+### 1. Get the code and create the token
 
 ```bash
-uvx --from git+https://github.com/msieurthenardier/mcp-sonos mcp-sonos
+git clone https://github.com/msieurthenardier/mcp-sonos.git
+cd mcp-sonos
+mkdir -p secrets certs          # before the first start, or Docker creates them as root
+(umask 077; openssl rand -hex 32 > secrets/token)
+echo 'HOST_IP=192.168.1.50' >> .env
 ```
 
-`uvx` handles the virtualenv, dependencies, and runs the server over
-stdio. The first invocation downloads the Piper voice model (~60 MB)
-into `~/.cache/mcp-sonos/voices/` — subsequent runs reuse it.
+The token must be at least 32 characters; the server refuses to start without
+one. The service runs as user ID 1000 and must be able to read the owner-only
+token file. If your ID differs (`id -u`), add `SERVICE_UID=<your id>` to `.env`.
 
-### As an MCP server in Claude Code / Claude Desktop / your agent
+### 2. Start the stack
+
+```bash
+docker compose up -d --build
+docker compose ps               # both services should be running, sonos healthy
+```
+
+Both containers restart automatically unless you stop them, so the service
+comes back after a reboot once Docker itself starts. To update, `git pull` and
+run the same `up -d --build` command, then `docker compose restart caddy`, which
+is needed to pick up a changed `caddy/Caddyfile`.
+
+### 3. Export and trust the root certificate
+
+```bash
+docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt certs/root.crt
+```
+
+Every client must trust this certificate once. It stays the same across
+restarts and rebuilds. `docker compose down -v` deletes it, and every client
+then needs the new one.
+
+How to trust it depends on the client. Claude Code and other Node programs
+read `NODE_EXTRA_CA_CERTS` (below). A FastMCP client takes
+`Client(url, auth=token, verify="root.crt")`. To trust it system-wide:
+
+- Debian/Ubuntu: copy it to `/usr/local/share/ca-certificates/mcp-sonos.crt`, then `sudo update-ca-certificates`
+- macOS: `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain root.crt`
+- Windows: `certutil -addstore -user Root root.crt`
+
+A system-wide root can vouch for any site, so only trust it on devices you
+control, and keep the `caddy_data` volume private.
+
+### 4. Connect Claude Code
+
+Claude Code reads `NODE_EXTRA_CA_CERTS` from the environment it **starts
+in**, so export it (for example in your shell profile) before launching it.
+Export the token too, so it stays out of config files:
+
+```bash
+export NODE_EXTRA_CA_CERTS=/path/to/mcp-sonos/certs/root.crt
+export SONOS_MCP_TOKEN="$(cat /path/to/mcp-sonos/secrets/token)"
+```
+
+Then add the server to `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "sonos": {
+      "type": "http",
+      "url": "https://192.168.1.50:8443/mcp",
+      "headers": { "Authorization": "Bearer ${SONOS_MCP_TOKEN}" }
+    }
+  }
+}
+```
+
+Use the `HOST_IP` address in the URL, even on the same machine: the
+certificate is issued for that address only.
+
+### Connecting from another device
+
+Copy `certs/root.crt` to the device (it is not secret) and give it the token
+over a private channel. Trust the certificate as above, and connect to the
+same URL, `https://192.168.1.50:8443/mcp`, sending the header
+`Authorization: Bearer <token>`.
+
+### Rotating the token
+
+There is one token, shared by all clients. To revoke it, write a new one,
+restart the server, and update every client:
+
+```bash
+(umask 077; openssl rand -hex 32 > secrets/token)
+docker compose restart sonos
+```
+
+### Optional: a media folder for `play_file`
+
+`play_file` can only play files from one folder, mounted read-only into the
+container as `/media`. Point it at a host folder in `.env`, then run
+`docker compose up -d`:
+
+```bash
+MEDIA_DIR=/srv/sonos-media
+```
+
+Callers pass **container** paths, such as `/media/chime.mp3`. The default is
+the empty `./media` folder in the repo.
+
+### Running from source
+
+For development. The server is plain HTTP, listens on loopback only
+(`http://127.0.0.1:9100/mcp`), and still requires a token. It does not read
+`.env`; export variables in your shell.
+
+```bash
+uv venv && source .venv/bin/activate
+uv pip install -e .
+mkdir -p secrets && test -e secrets/token || (umask 077; openssl rand -hex 32 > secrets/token)
+MCP_TOKEN_FILE=secrets/token mcp-sonos
+```
+
+Do not set `MCP_HOST` to a LAN address without TLS in front: the token would
+cross the network in clear text.
+
+### Migrating from the `uvx` stdio setup
+
+Versions before 0.7.0 were started by the MCP client over stdio. That is gone:
+an unpinned `uvx` entry now fails at startup asking for `MCP_TOKEN_FILE`.
+
+1. Start the stack (steps 1-3 above). Move settings from the old entry's `env`
+   block into `.env`: `SONOS_IPS`, `SONOS_SCAN_NETWORKS`, `PIPER_VOICE`, and
+   the timeouts keep their names. `AUDIO_MEDIA_ROOT` becomes `MEDIA_DIR`, and
+   `play_file` paths become `/media/...`. `AUDIO_PORT` is fixed at 8765.
+2. Replace the `command`/`args` entry with the HTTP entry from step 4. The
+   voice model downloads again, onto a Docker volume.
+3. Playlists are not carried over (they were never saved).
+
+To stay on stdio instead, pin the last stdio commit:
 
 ```json
 {
@@ -76,7 +225,7 @@ into `~/.cache/mcp-sonos/voices/` — subsequent runs reuse it.
     "sonos": {
       "command": "uvx",
       "args": [
-        "--from", "git+https://github.com/msieurthenardier/mcp-sonos",
+        "--from", "git+https://github.com/msieurthenardier/mcp-sonos@89b35b1",
         "mcp-sonos"
       ],
       "env": {}
@@ -85,30 +234,39 @@ into `~/.cache/mcp-sonos/voices/` — subsequent runs reuse it.
 }
 ```
 
-The `env` block is optional — discovery works with zero configuration on
-most home LANs. See [Configuration](#configuration-env-vars) below for
-when to set `SONOS_IPS`, `SONOS_SCAN_NETWORKS`, or `HOST_IP`.
+### Known limits of the service
 
-### From source
-
-```bash
-git clone https://github.com/msieurthenardier/mcp-sonos.git
-cd mcp-sonos
-uv venv && source .venv/bin/activate
-uv pip install -e .
-mcp-sonos
-```
+- **Concurrent calls can interleave.** Nothing serializes calls from
+  different clients, or parallel calls from one. Have one agent drive the
+  speakers at a time.
+- **`play_url` and `play_file` can outlive a client's timeout.** They block
+  until the clip ends; the client may give up first.
+- **Playlists are lost on any restart**, and the speech cache when the
+  container is recreated.
+- **A restart during `say` or `play_url`** can leave speakers regrouped, or a
+  native queue not resumed.
+- **Speakers and clients cannot be told apart by address**: requests reach the
+  containers from Docker's gateway.
 
 ## Configuration (env vars)
 
-All optional. Set them in the MCP client's `env` block, or via a `.env`
-file when running from source. See `.env.example` in the repo.
+With Docker Compose, set these in `.env` next to `compose.yaml`; only
+`HOST_IP` is required. Compose fixes `MCP_HOST`, `MCP_PORT`, `MCP_TOKEN_FILE`,
+`AUDIO_PORT`, `AUDIO_MEDIA_ROOT`, and `PIPER_DATA_DIR` to match its ports and
+mounts. When running from source, export variables in your shell. See
+`.env.example`.
 
 | var | default | when to set it |
 |---|---|---|
+| `MCP_TOKEN_FILE` | _(required; no default)_ | File holding the access token (at least 32 printable ASCII characters with no spaces; surrounding whitespace is ignored). The server does not start without it. |
+| `MCP_HOST` | `127.0.0.1` | Address the MCP endpoint binds. Compose uses `0.0.0.0` on its private network. |
+| `MCP_PORT` | `9100` | Port of the MCP endpoint (plain HTTP). Keep it outside 8000-8999. |
+| `MEDIA_DIR` | `./media` | Compose only: host folder mounted read-only as `/media` for `play_file`. |
+| `SERVICE_UID` | `1000` | Compose only: user ID the service runs as. Must be able to read `secrets/token`. After changing it, rebuild and remove the voices volume. |
+| `EXTRACT_FETCH_TIMEOUT_SECONDS` | `15` | Timeout for fetching a web page in `playlist_from_page`. |
 | `SONOS_IPS` | _(empty — zero-config discovery)_ | Comma-separated **seed** IPs, tried in order. The first one that answers is expanded to the whole visible household (not restricted to just the listed IPs) — this is a way *in* on networks where the default bounded scan or SSDP can't reach the speakers, not an exhaustive allow-list. Unlisted household members are no longer hidden. Set it for deterministic startup, or when neither the scan nor SSDP works from this host (isolated guest VLANs, some Docker/VPN setups). Get the IPs from your router or the Sonos app. |
 | `SONOS_SCAN_NETWORKS` | _(derived from `HOST_IP`'s network, clamped to /24)_ | Comma-separated CIDRs (each `/16` or narrower) that override the default bounded subnet scan (stage 2 of discovery, used when no seed answers). Set this when the default derivation picks the wrong network, or to point the scan at a different subnet than this host's own. |
-| `HOST_IP` | _(auto-detected by routing probe + interface scan)_ | LAN IP the audio HTTP server should advertise to speakers. Also bounds the default `SONOS_SCAN_NETWORKS` derivation (discovery stage 2). Override when auto-detection picks the wrong interface — common when the host has multiple interfaces (Docker, VPN, WSL2 in NAT mode). Must be an IP **the speakers can reach**. |
+| `HOST_IP` | _(required by Compose; auto-detected from source)_ | LAN IP the audio HTTP server should advertise to speakers. Also bounds the default `SONOS_SCAN_NETWORKS` derivation (discovery stage 2). Override when auto-detection picks the wrong interface — common when the host has multiple interfaces (Docker, VPN, WSL2 in NAT mode). Must be an IP **the speakers can reach**. |
 | `AUDIO_PORT` | _(first free TCP port in 8000-8999)_ | Pin the audio server to a specific port. Useful when your firewall rule allows only one port instead of a range, or for stable logs. |
 | `AUDIO_MEDIA_ROOT` | _(unset — `play_file` disabled)_ | Directory the `play_file` tool is allowed to stage from. Capability scoping against a misaligned agent: when unset, `play_file` returns an error and stages nothing. Paths are resolved (symlinks followed) before the containment check; extensions are restricted to `.mp3`/`.wav`/`.flac`/`.m4a`/`.ogg`. Does not secure the audio HTTP host itself — see [Networking / topology limitations](#networking--topology-limitations). |
 | `PLAY_URL_RESUME_TIMEOUT_SECONDS` | `3600` | Maximum time `play_url()` (and `play_file()`, which calls it) blocks waiting for a clip to finish before giving up and attempting to resume a native Sonos queue (mid-track, best-effort). Generous default covers most long-form content; live streams that never stop won't auto-resume after this cap (silently swallowed). |
@@ -124,21 +282,23 @@ prints the observed hash so you can add it to `KNOWN_VOICE_HASHES` in
 
 ### Picking values
 
-- **Same machine as the server you ran from source**: leave everything empty. Zero-config discovery (seeds → learned seeds → bounded scan → SSDP) handles it. The scan only runs cold, or when nothing already known answers; it's deliberately rate-limited rather than full-speed, so it doesn't disrupt other LAN traffic to the speakers.
+- **Discovery**: set nothing but `HOST_IP` to begin with. Zero-config discovery (seeds → learned seeds → bounded scan → SSDP) handles it. The scan only runs cold, or when nothing already known answers; it's deliberately rate-limited rather than full-speed, so it doesn't disrupt other LAN traffic to the speakers.
 - **You hit "No speakers found" with the diagnostic error**: it names every seed tried (configured and learned), the network(s) scanned, and the SSDP result. Follow whichever hint it points at — usually `SONOS_IPS` (a known-good seed IP) or `SONOS_SCAN_NETWORKS` (the right subnet) fixes it.
 - **Audio server binds but speakers never fetch (`TRANSITIONING → STOPPED` with no HTTP hits)**: `HOST_IP` is wrong, or a firewall is blocking. Set `HOST_IP` to the IP a speaker on the LAN would use to reach this host.
-- **Container / VPN / multi-NIC host**: set `HOST_IP` (bounds both the audio server and the default scan network) and, if that's still not enough, `SONOS_IPS` or `SONOS_SCAN_NETWORKS` explicitly.
+- **Container / VPN / multi-NIC host**: SSDP does not work from the Compose stack. Set `HOST_IP` (bounds both the audio server and the default scan network) and, if that's still not enough, `SONOS_IPS` or `SONOS_SCAN_NETWORKS` explicitly.
 
 ## Network requirements
 
 The host running the MCP server must be on the **same LAN/VLAN/SSID**
-as the speakers, with:
+as the speakers, with (in addition to inbound TCP 8443 from your MCP clients):
 
 1. The bounded subnet scan or SSDP multicast reachable (or speakers listed via `SONOS_IPS` as seeds).
 2. **Inbound TCP** from each speaker to the host's audio server. Speakers
    pull audio over HTTP, so the OS firewall, host firewall, and any router
    ACLs between them and the host all need to allow the audio port range
-   (default 8000-8999, scope to your LAN CIDR).
+   (8765 with Compose; from source, default 8000-8999; scope to your LAN CIDR).
+   On a native Linux Docker host, published ports bypass `ufw`, so host
+   firewall rules may not limit the unauthenticated audio port to your LAN.
 3. Speakers reachable on **TCP 1400** outbound from the host (SoCo's UPnP
    control port). Usually not blocked, but VLAN ACLs sometimes do.
 
@@ -159,8 +319,9 @@ Then `wsl --shutdown` from Windows and reopen. WSL now shares the host's
 network interfaces and gets a real LAN IP.
 
 **2. Windows Firewall (inbound).** Even with mirrored mode, Windows
-blocks inbound connections to services bound in WSL. Open the audio
-server's port range from an elevated PowerShell:
+blocks inbound connections to services bound in WSL or published by Docker.
+Open the range, which covers both the audio port (8765) and HTTPS (8443),
+from an elevated PowerShell:
 
 ```powershell
 New-NetFirewallRule -DisplayName 'WSL-Sonos-Audio' `
@@ -247,8 +408,7 @@ Read these before you wire the server into an agent — they save real time.
   Runtime init. Subsequent calls are ~30 ms (voice cached in memory
   *and* content-hashed file cache, so identical text never re-synths).
 - **Voice model download requires internet** on first use. After that,
-  fully offline. Pre-warm by running `mcp-sonos` once before going
-  offline.
+  fully offline. Pre-warm with one `say` before going offline.
 - **Language ≠ accent ≠ voice.** "Spanish" via the default English voice
   sounds bad. Change `PIPER_VOICE` to e.g. `es_ES-mls_10246-medium`.
 
@@ -296,23 +456,23 @@ Read these before you wire the server into an agent — they save real time.
 ### Playlist limitations
 
 - **In-memory only.** Playlists vanish on server restart. No
-  persistence. Treat them as scratch space for the agent within a
-  single conversation/session.
+  persistence. All connected clients share them. Treat them as scratch
+  space.
 - **Two engines; routing is automatic.** `playlist_play` inspects the
   playlist URLs and picks the engine:
   - **Native Sonos queue** (`engine: "native_queue"`) — all URLs are
     external (not served by this MCP process). Items are bulk-loaded
     into the speaker's hardware queue. The speaker advances tracks
-    independently; playback **survives an MCP restart or reap**.
+    independently; playback **survives a server restart**.
     `playlist_status`, `playlist_next`, `playlist_previous`, and
     `playlist_stop` drive the live coordinator directly — they work
-    even after a reap (operating on whatever the coordinator is
+    even after a restart (operating on whatever the coordinator is
     currently playing).
   - **Worker thread** (`engine: "worker"`) — any URL is MCP-hosted
     (served by this process's audio HTTP server) or the server's
     host/port isn't yet known. An in-process background thread drives
-    `play_uri` for each track. Playback stops when the MCP process
-    exits or is reaped. **Voice items** (`text` instead of `url`, see
+    `play_uri` for each track. Playback stops when the server
+    stops. **Voice items** (`text` instead of `url`, see
     `playlist_add`) are synthesized at add time to an MCP-hosted WAV,
     so any playlist containing one always uses the worker engine. Items
     appended while a worker playlist is still playing are played; once
@@ -342,12 +502,11 @@ Read these before you wire the server into an agent — they save real time.
 
 ### Operational
 
-- **TTS cache grows unbounded** in `/tmp/mcp-sonos-audio/`. On
-  long-running deployments, prune it periodically or restart the
-  server.
-- **Single process, single audio host.** Two MCP server instances on
-  the same host will fight over ports unless `AUDIO_PORT` is set
-  differently. Don't run two.
+- **TTS cache grows unbounded** in `/tmp/mcp-sonos-audio/` (inside the
+  container with Compose). Prune it periodically, or recreate the container
+  with `docker compose up -d --force-recreate sonos`.
+- **Single process, single audio host.** Run one instance per household.
+  Two would fight over ports, and over the speakers.
 
 ## System prompt for your agent
 
@@ -362,7 +521,8 @@ no Sonos cloud involved.
 
 - Discovery: `list_speakers`, `list_groups`, `refresh_speakers`, `now_playing`
 - Playback: `play_url(speakers[], url, title?, detach?)`,
-  `play_file(speakers[], path, title?, detach?)`,
+  `play_file(speakers[], path, title?, detach?)` (`path` is on the server,
+  under `/media` in the standard deployment),
   `play_stream(speakers[], url, title?, detach?)`
 - Transport (single speaker; resolves to that speaker's group coordinator):
   `pause`, `resume`, `stop`, `next_track`, `previous_track`
@@ -461,11 +621,11 @@ no Sonos cloud involved.
     beats N individual `playlist_add` calls), then `playlist_play`.
     The response includes `engine: "native_queue"` or `engine:
     "worker"` — check this key. With `native_queue` (all-external
-    URLs), playback lives on the speaker hardware and survives an MCP
-    restart or reap; `playlist_status`, `playlist_next`,
-    `playlist_previous`, and `playlist_stop` work even after a reap
+    URLs), playback lives on the speaker hardware and survives a server
+    restart; `playlist_status`, `playlist_next`,
+    `playlist_previous`, and `playlist_stop` work even after a restart
     by driving the live coordinator directly. With `worker`, playback
-    runs in-process and stops if the MCP server exits. Playlists are
+    runs in-process and stops if the server restarts. Playlists are
     in-memory only (no persistence across server restart). Adding items
     to a playlist that is still playing on the **worker engine** works:
     the worker picks up appended items when it reaches the end of what
@@ -493,11 +653,12 @@ no Sonos cloud involved.
     songs they introduce. Keep segments short (a sentence or two; the cap is
     1000 characters), and use `say` instead for long announcements. A
     playlist with voice items runs on the worker engine and stops if the
-    MCP server exits. `playlist_previous` follows play order, so from the
+    server restarts. `playlist_previous` follows play order, so from the
     song after a voice item it replays the voice item.
 
 ## What NOT to do
 
+- Don't issue speaker-changing calls in parallel — they can interleave.
 - Don't pass HLS (`.m3u8`) URLs — Sonos will reject them.
 - Don't pass Spotify/YouTube/Apple Music URLs — this MCP has no
   service auth. Stick to direct audio URLs (MP3/AAC/WAV/FLAC over HTTP).
@@ -531,7 +692,8 @@ suggest the user power-cycle it or check the Sonos app.
 
 ```
 mcp_sonos/
-├── server.py       # FastMCP — tool registration, stdio transport
+├── server.py       # FastMCP — tool registration, HTTP transport, /healthz
+├── _startup.py     # Access token check, bearer verifier, bind address
 ├── controller.py   # All business logic; MCP-agnostic, unit-testable
 ├── speakers.py     # Discovery (seeds -> learned seeds -> bounded scan -> SSDP) + name resolution
 ├── audio_host.py   # Persistent HTTP server hosting TTS / staged files
@@ -539,6 +701,8 @@ mcp_sonos/
 └── tts.py          # Piper voice loading + content-hash cache
 ```
 
+- `Dockerfile`, `compose.yaml`, and `caddy/Caddyfile` at the repo root
+  package the server behind HTTPS.
 - One `SonosController` per process. Audio HTTP server starts on
   controller init and stays up for the life of the server.
 - Playlist routing: `playlist_play` checks whether any URL is
@@ -576,9 +740,6 @@ Hardening ideas for when this gets picked back up:
   anyone on the LAN. Bearer token in URL is enough.
 - **Multi-household support** — current code assumes one Sonos system
   per process. Multiple households would need scoping.
-- **Async SoCo wrapping** — SoCo is sync; wrap each tool call in
-  `asyncio.to_thread()` so the FastMCP event loop isn't blocked
-  during long ops like `say`.
 
 ## Acknowledgements
 
