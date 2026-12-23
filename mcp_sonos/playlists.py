@@ -11,8 +11,10 @@ the session.
 
 Item kinds: a *track* (an audio `url`) or a *voice* item (`text`
 synthesized at add time to an MCP-hosted WAV via the injected
-`synthesize_voice`). Voice items carry the hosted URL, so a playlist with
-any voice item routes to the worker engine. On the worker engine, items
+`synthesize_voice`). A track can also be added by library path (`file`) or
+as a whole `album`: the injected `library` resolves it and `register_file`
+gives the song an MCP-hosted URL. Voice and library items carry hosted
+URLs, so a playlist with any of them routes to the worker engine. On the worker engine, items
 appended while the playlist is still playing are picked up: the worker
 schedules item *objects* (identity, not indices) and extends its play
 order from `playlist.items` under `self._lock` when it reaches the end.
@@ -29,6 +31,7 @@ import random
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import quote, urlparse
 
@@ -36,6 +39,7 @@ from soco import SoCo
 from soco.data_structures import DidlMusicTrack, DidlResource
 
 from ._retry import with_stale_coord_retry
+from .library import LibraryError, MusicLibrary, Song
 from ._urls import any_mcp_hosted, validate_http_url
 
 
@@ -49,6 +53,12 @@ QUEUE_PARENT_ID = "A:TRACKS"
 # Hard cap on voice-item text (DD-4). Over-cap text is an error, never
 # truncated. Long-form narration should use `say`.
 MAX_VOICE_TEXT_CHARS = 1000
+
+# Most songs (`file` and `album` items, expanded) one add call may append.
+MAX_SONGS_PER_ADD = 500
+
+_SOURCES = ("url", "text", "file", "album")
+_SOURCE_NAMES = "'url', 'text', 'file', or 'album'"
 
 
 log = logging.getLogger("mcp_sonos.playlists")
@@ -71,6 +81,11 @@ class PlaylistItem:
     url: str
     title: Optional[str] = None
     text: Optional[str] = None  # set only for voice items
+    # Set for library songs; `file` is the library path.
+    artist: Optional[str] = None
+    album: Optional[str] = None
+    duration: Optional[float] = None  # seconds
+    file: Optional[str] = None
 
     @property
     def kind(self) -> str:
@@ -80,6 +95,11 @@ class PlaylistItem:
         d = {"kind": self.kind, "url": self.url, "title": self.title}
         if self.text is not None:
             d["text"] = self.text
+        # Left out when empty, so other items' responses are unchanged.
+        for key in ("artist", "album", "duration", "file"):
+            value = getattr(self, key)
+            if value not in (None, ""):
+                d[key] = value
         return d
 
 
@@ -144,6 +164,8 @@ class PlaylistManager:
         audio_port: int = 0,
         invalidate_speakers_cache: Callable[[], None] = lambda: None,
         synthesize_voice: Optional[Callable[[str], str]] = None,
+        library: Optional[MusicLibrary] = None,
+        register_file: Optional[Callable[[Path], str]] = None,
     ):
         """`resolve_coordinator(name) -> (named_speaker, coordinator)` is
         injected so tests / future refactors don't pull in the whole
@@ -165,7 +187,14 @@ class PlaylistManager:
         text to an MCP-hosted audio URL at add time. `None` (bare test
         construction) makes adding a voice item a `PlaylistError`. It is
         always called outside `self._lock`.
+
+        `library` resolves `file` and `album` items and `register_file(path)
+        -> hosted_url` serves their songs; without both, adding one is a
+        `PlaylistError`. Also only used outside `self._lock`: resolving may
+        wait on a scan.
         """
+        self._library = library
+        self._register_file = register_file
         self._synthesize_voice = synthesize_voice
         self._resolve_coordinator = resolve_coordinator
         self._host_ip = host_ip
@@ -207,55 +236,139 @@ class PlaylistManager:
             return pl
 
     def _normalize_item(
-        self, url, text, title, *, where: str = ""
-    ) -> "PlaylistItem | tuple[str, Optional[str]]":
-        """Validate one add request (DD-1). Returns a ready track
-        `PlaylistItem`, or a pending voice spec `(text, title)` that still
-        needs synthesis. `where` is an error-message prefix (`items[i]: `).
+        self, raw: dict, *, where: str = ""
+    ) -> "PlaylistItem | tuple[str, str, Optional[str]]":
+        """Validate the shape of one add request. Returns a ready URL
+        `PlaylistItem`, or a pending `(source, value, title)` for a voice,
+        file, or album item. `where` is an error-message prefix (`items[i]: `).
         """
-        for label, val in (("url", url), ("text", text), ("title", title)):
+        for label in (*_SOURCES, "title"):
+            val = raw.get(label)
             if val is not None and not isinstance(val, str):
                 raise PlaylistError(f"{where}{label} must be a string")
-        url = url.strip() if url is not None else ""
-        text = text.strip() if text is not None else ""
-        if url and text:
-            raise PlaylistError(f"{where}give exactly one of 'url' or 'text', not both")
-        if not url and not text:
-            raise PlaylistError(f"{where}needs a non-empty 'url' or 'text'")
-        if url:
+        title = raw.get("title")
+        given = {k: raw[k] for k in _SOURCES if raw.get(k) is not None and raw[k].strip()}
+        if len(given) > 1:
+            raise PlaylistError(
+                f"{where}give exactly one of {_SOURCE_NAMES}, not "
+                + " and ".join(repr(k) for k in given)
+            )
+        if not given:
+            raise PlaylistError(f"{where}needs a non-empty {_SOURCE_NAMES}")
+        (source, value), = given.items()
+        if source == "url":
+            url = value.strip()
             try:
                 validate_http_url(url)
             except ValueError as e:
                 raise PlaylistError(f"{where}{e}")
             return PlaylistItem(url=url, title=title)
-        if len(text) > MAX_VOICE_TEXT_CHARS:
+        if source == "text":
+            text = value.strip()
+            if len(text) > MAX_VOICE_TEXT_CHARS:
+                raise PlaylistError(
+                    f"{where}text is {len(text)} chars; max is {MAX_VOICE_TEXT_CHARS} "
+                    "(use `say` for long-form narration)"
+                )
+            if self._synthesize_voice is None:
+                raise PlaylistError(
+                    f"{where}voice items are unavailable: no speech synthesizer is configured"
+                )
+            return ("text", text, title)
+        if self._library is None or self._register_file is None:
             raise PlaylistError(
-                f"{where}text is {len(text)} chars; max is {MAX_VOICE_TEXT_CHARS} "
-                "(use `say` for long-form narration)"
+                f"{where}library items are unavailable: no music library is configured"
             )
-        if self._synthesize_voice is None:
-            raise PlaylistError(
-                f"{where}voice items are unavailable: no speech synthesizer is configured"
-            )
-        return (text, title)
+        if source == "album":
+            if title:
+                raise PlaylistError(f"{where}'title' cannot be used with 'album'")
+            return ("album", value.strip(), None)
+        return ("file", value, title)  # not stripped: it is a file name
 
-    def _build_items(self, normalized: list) -> list["PlaylistItem"]:
-        """Synthesize pending voice specs (outside the lock), preserving
-        order. Raises PlaylistError (cause chained) on synthesis failure."""
-        out: list[PlaylistItem] = []
-        for n in normalized:
-            if isinstance(n, PlaylistItem):
-                out.append(n)
+    def _resolve_songs(self, normalized: list, wheres: list[str]) -> list:
+        """Replace each pending file or album entry by `("songs", [Song], title)`.
+
+        Reads only; the whole call is refused before anything is synthesized
+        or registered. All albums are looked up in one library call, so they
+        share its wait and rescan.
+        """
+        out = list(normalized)
+        for i, n in enumerate(normalized):
+            if not isinstance(n, PlaylistItem) and n[0] == "file":
+                try:
+                    out[i] = ("songs", [self._library.song(n[1])], n[2])
+                except LibraryError as e:
+                    raise PlaylistError(f"{wheres[i]}{e}") from e
+        wanted = {
+            i: n[1]
+            for i, n in enumerate(normalized)
+            if not isinstance(n, PlaylistItem) and n[0] == "album"
+        }
+        if wanted:
+            try:
+                albums = self._library.get_albums(list(wanted.values()))
+            except LibraryError as e:
+                i = next((i for i, a in wanted.items() if a == e.album_id), min(wanted))
+                raise PlaylistError(f"{wheres[i]}album {wanted[i]!r}: {e}") from e
+            for i, album_id in wanted.items():
+                out[i] = ("songs", list(albums[album_id].songs), None)
+        total = 0
+        for i, n in enumerate(out):
+            if not isinstance(n, PlaylistItem) and n[0] == "songs":
+                total += len(n[1])
+                if total > MAX_SONGS_PER_ADD:
+                    raise PlaylistError(
+                        f"{wheres[i]}one call adds at most {MAX_SONGS_PER_ADD} songs; "
+                        "split it into several calls"
+                    )
+        return out
+
+    def _build_items(self, resolved: list, wheres: list[str]) -> list["PlaylistItem"]:
+        """Turn validated entries into items (outside the lock), in order:
+        all speech is synthesized first, then songs are registered, so a
+        synthesis failure registers nothing. An album yields several items,
+        and every call yields new objects (the worker compares identity)."""
+        voices: dict[int, PlaylistItem] = {}
+        for i, n in enumerate(resolved):
+            if isinstance(n, PlaylistItem) or n[0] != "text":
                 continue
-            text, title = n
+            _, text, title = n
             try:
                 url = self._synthesize_voice(text)
             except Exception as e:
-                raise PlaylistError(f"voice synthesis failed: {e}") from e
-            out.append(
-                PlaylistItem(url=url, title=title or f"DJ: {text[:40]}", text=text)
-            )
+                raise PlaylistError(f"{wheres[i]}voice synthesis failed: {e}") from e
+            voices[i] = PlaylistItem(url=url, title=title or f"DJ: {text[:40]}", text=text)
+
+        out: list[PlaylistItem] = []
+        for i, n in enumerate(resolved):
+            if isinstance(n, PlaylistItem):
+                out.append(n)
+            elif i in voices:
+                out.append(voices[i])
+            else:
+                _, songs, title = n
+                out.extend(self._song_item(song, title, wheres[i]) for song in songs)
         return out
+
+    def _song_item(self, song: Song, title: Optional[str], where: str) -> "PlaylistItem":
+        try:
+            url = self._register_file(song.file)
+        except (OSError, ValueError) as e:
+            raise PlaylistError(f"{where}{e}") from e
+        return PlaylistItem(
+            url=url,
+            title=title or song.title,
+            artist=song.artist,
+            album=song.album,
+            duration=None if song.duration is None else round(song.duration, 1),
+            file=song.path,
+        )
+
+    def _append(self, pl: "Playlist", normalized: list, wheres: list[str]) -> "Playlist":
+        built = self._build_items(self._resolve_songs(normalized, wheres), wheres)
+        with self._lock:
+            pl.items.extend(built)
+            return pl
 
     def add(
         self,
@@ -264,32 +377,28 @@ class PlaylistManager:
         *,
         text: Optional[str] = None,
         title: Optional[str] = None,
+        file: Optional[str] = None,
+        album: Optional[str] = None,
     ) -> Playlist:
-        """Append a track (`url`) or a voice item (`text`) — exactly one."""
+        """Append a track (`url` or `file`), an `album`'s songs, or a voice
+        item (`text`) — exactly one."""
         pl = self._get_playlist(self._validate_name(name))
-        built = self._build_items([self._normalize_item(url, text, title)])
-        with self._lock:
-            pl.items.extend(built)
-            return pl
+        raw = {"url": url, "text": text, "title": title, "file": file, "album": album}
+        return self._append(pl, [self._normalize_item(raw)], [""])
 
     def add_many(self, name: str, items: list[dict]) -> Playlist:
-        """Bulk-add. Each dict has exactly one of `url` / `text`; `title` is
-        optional. Every item is validated before any is synthesized; the
-        playlist is unchanged if anything fails."""
+        """Bulk-add. Each dict has exactly one of `url` / `text` / `file` /
+        `album`; `title` is optional (not with `album`). Every item is checked
+        before anything is synthesized or registered; the playlist is
+        unchanged if anything fails."""
         pl = self._get_playlist(self._validate_name(name))
-        normalized = []
+        normalized, wheres = [], []
         for i, raw in enumerate(items):
             if not isinstance(raw, dict):
                 raise PlaylistError(f"items[{i}] must be an object")
-            normalized.append(
-                self._normalize_item(
-                    raw.get("url"), raw.get("text"), raw.get("title"), where=f"items[{i}]: "
-                )
-            )
-        built = self._build_items(normalized)
-        with self._lock:
-            pl.items.extend(built)
-            return pl
+            wheres.append(f"items[{i}]: ")
+            normalized.append(self._normalize_item(raw, where=wheres[i]))
+        return self._append(pl, normalized, wheres)
 
     def remove(self, name: str, index: int) -> Playlist:
         pl = self._get_playlist(self._validate_name(name))

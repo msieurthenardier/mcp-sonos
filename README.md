@@ -7,7 +7,9 @@ UPnP over your LAN. Built on [SoCo](https://github.com/SoCo/SoCo) and
 
 Designed to drop into an agentic system (Claude Code, custom agents,
 Home Assistant, anything that speaks MCP) so the agent can play your
-own music and speak on your speakers.
+own music and speak on your speakers. It can browse your music folders by
+artist, album, title, and genre, and play albums with spoken DJ segments in
+between.
 
 It runs as an always-on service: a container on a machine on your LAN that
 serves MCP over HTTPS, protected by an access token.
@@ -24,6 +26,7 @@ MCP tools, grouped by area:
 | maintenance | `reboot` |
 | grouping | `group`, `ungroup`, `partymode`, `dissolve_all_groups` |
 | TTS | `say` (`speakers=["all"]` for synced broadcast across every speaker) |
+| music library | `library_folders`, `library_albums`, `library_songs` (see [Music folders](#music-folders)) |
 | playlists | `playlist_create`, `playlist_delete`, `playlist_clear`, `playlist_add`, `playlist_add_many`, `playlist_from_page`, `playlist_remove`, `playlist_get`, `playlist_list`, `playlist_play`, `playlist_next`, `playlist_previous`, `playlist_stop`, `playlist_status` |
 
 `play_stream` is for never-ending live radio (Icecast/Shoutcast): it
@@ -55,8 +58,8 @@ formed works, not just the coordinator it returned.
 
 `playlist_play` uses **two engines** depending on URL type: all-external
 URLs → native Sonos queue (survives a server restart, speaker advances
-independently); any MCP-hosted or local-file URL → in-process worker
-thread. The response includes an `engine` key (`native_queue` or
+independently); any MCP-hosted URL (speech or a library song) → in-process
+worker thread. The response includes an `engine` key (`native_queue` or
 `worker`) so the agent knows which path is active.
 
 ## Install & run
@@ -70,7 +73,7 @@ address of the machine running the stack.
 | port | what | who connects |
 |---|---|---|
 | 8443 | HTTPS, MCP endpoint at `/mcp` (every other path is 404) | MCP clients |
-| 8765 | plain HTTP audio host (speech and `play_file` content) | speakers |
+| 8765 | plain HTTP audio host (speech and your music) | speakers |
 
 ### Prerequisites
 
@@ -184,18 +187,81 @@ restart the server, and update every client:
 docker compose restart sonos
 ```
 
-### Optional: a media folder for `play_file`
+### Music folders
 
-`play_file` can only play files from one folder, mounted read-only into the
-container as `/media`. Point it at a host folder in `.env`, then run
-`docker compose up -d`:
+The service can read up to 8 folders of music on the host, read-only. List
+them in `.env`: `MEDIA_DIR` first, then `MEDIA_DIR_2` to `MEDIA_DIR_8`. For
+example, two folders:
 
 ```bash
-MEDIA_DIR=/srv/sonos-media
+MEDIA_DIR=/srv/music
+MEDIA_DIR_2=/mnt/c/Users/you/Music/Live Recordings
 ```
 
-Callers pass **container** paths, such as `/media/chime.mp3`. The default is
-the empty `./media` folder in the repo.
+Then apply it:
+
+```bash
+docker compose up -d
+```
+
+- **Under WSL2, write Windows folders as `/mnt/c/...`**, not `C:\...`.
+- Spaces in a path need no quotes. If a path contains `$` or `#`, put it in
+  single quotes.
+- The service's user (`SERVICE_UID`) must be able to read the files.
+- **Check the spelling.** A mistyped folder is not an error: Docker creates an
+  empty folder, and it shows as having no songs.
+
+To check, ask your agent to list the music folders (`library_folders`). Each
+folder appears under the last part of its path (`music` and `Live Recordings`
+above; a repeated name gets ` (2)`), with its song count. Without
+`MEDIA_DIR`, the repo's `./media` folder is used, and it is listed once it
+holds a song.
+
+**What is read.** MP3, FLAC, WAV, M4A, and OGG files. Songs are found by their
+tags (title, artist, album artist, album, track, disc, year, genre). Songs
+without tags still play: the file name gives the title and track number, and
+the folder name gives the album. Cover art and playlist files (`.m3u`) are
+not used.
+
+**When changes show up.** Folders are scanned when the service starts, again
+on browsing when the last scan is over a minute old, and at once with
+`library_folders(refresh=true)`. The first scan of a few thousand songs on a
+Windows drive takes about half a minute; until it finishes, results are
+marked incomplete and albums cannot be added yet.
+
+**Using it.** An agent finds albums with `library_albums` and songs with
+`library_songs`, then builds a playlist. One call can mix whole albums
+(`album`), single songs (`file`), and spoken DJ segments (`text`):
+
+```json
+{
+  "name": "tonight",
+  "items": [
+    {"text": "Here is the first record of the evening."},
+    {"album": "<album_id from library_albums>"},
+    {"text": "And one more to finish."},
+    {"file": "music/Some Artist/Some Song.flac"}
+  ]
+}
+```
+
+That is the input to `playlist_add_many` (after `playlist_create`); then
+`playlist_play` starts it. A song's `file` value is the `path` that
+`library_songs` returns. `play_file` takes the same paths, or a container
+path: `/media/...` for `MEDIA_DIR`, `/media2/...` for `MEDIA_DIR_2`, and so on.
+
+### What changed in 1.1.0
+
+- New: up to 8 music folders, the three `library_*` tools, and `file` and
+  `album` playlist items.
+- `MEDIA_DIR` and `/media/...` paths keep working.
+- `play_file` plays files where they are; it no longer copies them into the
+  audio host's cache.
+- A relative `play_file` path is now a library path (`<folder name>/...`).
+  It used to be resolved against the server's working directory.
+- The audio host serves several speakers at once.
+- To update, `git pull`, then `docker compose up -d --build`. Playlists are
+  lost on a restart, so build them again.
 
 ### Running from source
 
@@ -220,8 +286,8 @@ an unpinned `uvx` entry now fails at startup asking for `MCP_TOKEN_FILE`.
 
 1. Start the stack (steps 1-3 above). Move settings from the old entry's `env`
    block into `.env`: `SONOS_IPS`, `SONOS_SCAN_NETWORKS`, `PIPER_VOICE`, and
-   the timeouts keep their names. `AUDIO_MEDIA_ROOT` becomes `MEDIA_DIR`, and
-   `play_file` paths become `/media/...`. `AUDIO_PORT` is fixed at 8765.
+   the timeouts keep their names. `AUDIO_MEDIA_ROOT` becomes `MEDIA_DIR` (see
+   [Music folders](#music-folders)), and `play_file` paths become `/media/...`. `AUDIO_PORT` is fixed at 8765.
 2. Replace the `command`/`args` entry with the HTTP entry from step 4. The
    voice model downloads again, onto a Docker volume.
 3. Playlists are not carried over (they were never saved).
@@ -270,14 +336,15 @@ mounts. When running from source, export variables in your shell. See
 | `MCP_TOKEN_FILE` | _(required; no default)_ | File holding the access token (at least 32 printable ASCII characters with no spaces; surrounding whitespace is ignored). The server does not start without it. |
 | `MCP_HOST` | `127.0.0.1` | Address the MCP endpoint binds. Compose uses `0.0.0.0` on its private network. |
 | `MCP_PORT` | `9100` | Port of the MCP endpoint (plain HTTP). Keep it outside 8000-8999. |
-| `MEDIA_DIR` | `./media` | Compose only: host folder mounted read-only as `/media` for `play_file`. |
+| `MEDIA_DIR` | `./media` | Compose only: first music folder on the host, mounted read-only as `/media`. See [Music folders](#music-folders). |
+| `MEDIA_DIR_2` ... `MEDIA_DIR_8` | _(unset)_ | Compose only: more music folders, mounted read-only as `/media2` ... `/media8`. |
 | `SERVICE_UID` | `1000` | Compose only: user ID the service runs as. Must be able to read `secrets/token`. After changing it, rebuild and remove the voices volume. |
 | `EXTRACT_FETCH_TIMEOUT_SECONDS` | `15` | Timeout for fetching a web page in `playlist_from_page`. |
 | `SONOS_IPS` | _(empty — zero-config discovery)_ | Comma-separated **seed** IPs, tried in order. The first one that answers is expanded to the whole visible household (not restricted to just the listed IPs) — this is a way *in* on networks where the default bounded scan or SSDP can't reach the speakers, not an exhaustive allow-list. Unlisted household members are no longer hidden. Set it for deterministic startup, or when neither the scan nor SSDP works from this host (isolated guest VLANs, some Docker/VPN setups). Get the IPs from your router or the Sonos app. |
 | `SONOS_SCAN_NETWORKS` | _(derived from `HOST_IP`'s network, clamped to /24)_ | Comma-separated CIDRs (each `/16` or narrower) that override the default bounded subnet scan (stage 2 of discovery, used when no seed answers). Set this when the default derivation picks the wrong network, or to point the scan at a different subnet than this host's own. |
 | `HOST_IP` | _(required by Compose; auto-detected from source)_ | LAN IP the audio HTTP server should advertise to speakers. Also bounds the default `SONOS_SCAN_NETWORKS` derivation (discovery stage 2). Override when auto-detection picks the wrong interface — common when the host has multiple interfaces (Docker, VPN, WSL2 in NAT mode). Must be an IP **the speakers can reach**. |
 | `AUDIO_PORT` | _(first free TCP port in 8000-8999)_ | Pin the audio server to a specific port. Useful when your firewall rule allows only one port instead of a range, or for stable logs. |
-| `AUDIO_MEDIA_ROOT` | _(unset — `play_file` disabled)_ | Directory the `play_file` tool is allowed to stage from. Capability scoping against a misaligned agent: when unset, `play_file` returns an error and stages nothing. Paths are resolved (symlinks followed) before the containment check; extensions are restricted to `.mp3`/`.wav`/`.flac`/`.m4a`/`.ogg`. Does not secure the audio HTTP host itself — see [Networking / topology limitations](#networking--topology-limitations). |
+| `AUDIO_MEDIA_ROOT` | _(unset — no library, `play_file` disabled)_ | From source: the music folders, one path or several separated by `:` (`;` on Windows). Compose sets it from `MEDIA_DIR*`. The library and `play_file` read only inside these folders: paths are resolved (symlinks followed) before the check, and only `.mp3`/`.wav`/`.flac`/`.m4a`/`.ogg` are accepted. See [Networking / topology limitations](#networking--topology-limitations) for what the audio host exposes. |
 | `PLAY_URL_RESUME_TIMEOUT_SECONDS` | `3600` | Maximum time `play_url()` (and `play_file()`, which calls it) blocks waiting for a clip to finish before giving up and attempting to resume a native Sonos queue (mid-track, best-effort). Generous default covers most long-form content; live streams that never stop won't auto-resume after this cap (silently swallowed). |
 | `PIPER_VOICE` | `en_US-lessac-medium` | Any [Piper voice](https://huggingface.co/rhasspy/piper-voices). Format: `<lang>-<speaker>-<quality>`. Higher quality voices are larger; "medium" is a good balance (~60 MB). |
 | `PIPER_DATA_DIR` | `~/.cache/mcp-sonos/voices` | Where voice models are cached. Set this if you want the cache to persist somewhere specific (e.g., a shared volume across container restarts). |
@@ -367,8 +434,12 @@ Read these before you wire the server into an agent — they save real time.
   *built-in* music-service integrations via the Sonos app; this MCP
   just doesn't add that capability.)
 - **Supported formats**: MP3 (CBR 128-320 kbps, 44.1 kHz preferred),
-  WAV (8-48 kHz, 16-bit PCM), FLAC. Avoid 48 kHz where you can; some
-  older Sonos hardware glitches on it.
+  WAV (8-48 kHz, 16-bit PCM), FLAC, M4A, OGG. Avoid 48 kHz where you can;
+  some older Sonos hardware glitches on it.
+- **Some files are listed but will not play.** Files are sent as they are,
+  with no conversion. A speaker may refuse some of them, such as Opus in OGG,
+  or FLAC or WAV above 48 kHz. In a playlist, a refused song is skipped
+  silently.
 
 ### Sonos / SoCo limitations
 
@@ -429,19 +500,14 @@ Read these before you wire the server into an agent — they save real time.
 - **Cloud / remote hosts cannot work** unless you VPN them onto the
   LAN. There's no proxy that solves "the agent runs on a public VM and
   speakers are at home."
-- **Audio server is unauthenticated.** Anything served by the audio
-  HTTP server (TTS cache + staged `play_file` content) is readable by
-  anyone on the LAN who can reach the port. The Windows Firewall rule
-  scopes it to your subnet, but on a hostile LAN treat it as
-  effectively public. Two narrowings worth knowing: (a) `play_file`
-  cannot stage files outside `AUDIO_MEDIA_ROOT` (and rejects calls
-  entirely when that env var is unset), so a misaligned agent cannot
-  copy e.g. `~/.ssh/id_rsa` into the serve root; (b) directory listing
-  is disabled — `GET /` returns 404, so a LAN listener cannot enumerate
-  what's inside the serve root. Direct access by known filename still
-  works (Sonos needs that to fetch audio), so any file already in the
-  serve root remains readable to anyone who can guess or learn its
-  name.
+- **Audio server is unauthenticated.** Anyone on the LAN who can reach the
+  port and knows a URL can fetch that file. It serves only two things:
+  synthesized speech, and songs that have been added to a playlist or played
+  with `play_file` since the server started. Songs are served from the music
+  folders under random URLs, which stop working on restart; other files in
+  those folders cannot be fetched, and nothing can be listed. The Windows
+  Firewall rule scopes the port to your subnet, but on a hostile LAN treat
+  the audio host as public.
 - **Discovery cache is 30 s, with one built-in early refresh.** A speaker
   rename or a new speaker showing up normally takes up to 30 s to reflect
   in `list_speakers`. The one exception: if the agent addresses a speaker
@@ -464,7 +530,8 @@ Read these before you wire the server into an agent — they save real time.
 
 ### Playlist limitations
 
-- **In-memory only.** Playlists vanish on server restart. No
+- **In-memory only.** Playlists vanish on server restart, and library song
+  URLs stop working. No
   persistence. All connected clients share them. Treat them as scratch
   space.
 - **Two engines; routing is automatic.** `playlist_play` inspects the
@@ -478,7 +545,8 @@ Read these before you wire the server into an agent — they save real time.
     even after a restart (operating on whatever the coordinator is
     currently playing).
   - **Worker thread** (`engine: "worker"`) — any URL is MCP-hosted
-    (served by this process's audio HTTP server) or the server's
+    (served by this process's audio HTTP server, which includes every
+    library song) or the server's
     host/port isn't yet known. An in-process background thread drives
     `play_uri` for each track. Playback stops when the server
     stops. **Voice items** (`text` instead of `url`, see
@@ -530,8 +598,8 @@ no Sonos cloud involved.
 
 - Discovery: `list_speakers`, `list_groups`, `refresh_speakers`, `now_playing`
 - Playback: `play_url(speakers[], url, title?, detach?)`,
-  `play_file(speakers[], path, title?, detach?)` (`path` is on the server,
-  under `/media` in the standard deployment),
+  `play_file(speakers[], path, title?, detach?)` (`path` is a song path from
+  `library_songs`, or a path on the server inside a music folder),
   `play_stream(speakers[], url, title?, detach?)`
 - Transport (single speaker; resolves to that speaker's group coordinator):
   `pause`, `resume`, `stop`, `next_track`, `previous_track`
@@ -544,10 +612,16 @@ no Sonos cloud involved.
   a list of one or more speaker names, or the single-item list `["all"]`
   for a synchronized announcement across every speaker (`"all"` cannot be
   combined with other names; `detach` is ignored for it)
+- Music library (the user's own music folders):
+  `library_folders(refresh?)`, `library_albums(query?, artist?, genre?)`,
+  `library_songs(query?, album_id?, artist?, genre?)`; all take `limit`
+  (default 50, max 200) and `offset`, and return `total`
 - Playlists (in-memory, named):
-  `playlist_create`, `playlist_add(name, url?, text?, title?)` (exactly
-  one of `url` or `text`; `text` is a spoken DJ segment, max 1000 chars),
-  `playlist_add_many(name, items[])` (each item `{url|text, title?}`),
+  `playlist_create`, `playlist_add(name, url?, text?, title?, file?, album?)`
+  (exactly one of `url`, `text`, `file`, or `album`; `file` is a song `path`,
+  `album` an `album_id`, `text` a spoken DJ segment, max 1000 chars),
+  `playlist_add_many(name, items[])` (each item
+  `{url|text|file|album, title?}`; no `title` with `album`),
   `playlist_from_page(name, page_url, limit?, offset?, shuffle?,
   speakers?, detach?)` — build a playlist from a web page's `.mp3` links,
   optionally starting playback in the same call,
@@ -665,12 +739,26 @@ no Sonos cloud involved.
     server restarts. `playlist_previous` follows play order, so from the
     song after a voice item it replays the voice item.
 
+14. **The user's own music.** Look in the library before asking for a URL.
+    Search with `library_albums` or `library_songs`; page with `offset` when
+    `total` is larger than what you got. To play albums with DJ segments,
+    build everything in one `playlist_add_many` call, for example
+    `[{"text": "First up..."}, {"album": "<album_id>"}, {"text": "Next..."},
+    {"file": "<song path>"}]`, then `playlist_play` it unshuffled. An album
+    expands into its songs in disc and track order. If any item is invalid,
+    nothing is added and the error names the item; "still scanning" means wait
+    a few seconds and retry. `scanning: true` in a result means it may be
+    slightly behind; use `library_folders(refresh=true)` after the user adds
+    files. A folder with a `hint` and no songs is probably mistyped in the
+    server's settings: tell the user.
+
 ## What NOT to do
 
 - Don't issue speaker-changing calls in parallel — they can interleave.
 - Don't pass HLS (`.m3u8`) URLs — Sonos will reject them.
 - Don't pass Spotify/YouTube/Apple Music URLs — this MCP has no
-  service auth. Stick to direct audio URLs (MP3/AAC/WAV/FLAC over HTTP).
+  service auth. Stick to direct audio URLs (MP3/AAC/WAV/FLAC over HTTP) or
+  the music library.
 - Don't manually generate TTS files and pass URLs to `play_url` —
   use `say`.
 - Don't poll `now_playing` to wait for an announcement to finish; `say`
@@ -705,7 +793,9 @@ mcp_sonos/
 ├── _startup.py     # Access token check, bearer verifier, bind address
 ├── controller.py   # All business logic; MCP-agnostic, unit-testable
 ├── speakers.py     # Discovery (seeds -> learned seeds -> bounded scan -> SSDP) + name resolution
-├── audio_host.py   # Persistent HTTP server hosting TTS / staged files
+├── audio_host.py   # Threaded HTTP server for speech and registered songs
+├── library.py      # Music folders, containment, index, albums, search
+├── _tags.py        # Tag and duration reader (standard library only)
 ├── playlists.py    # Named playlists + two-engine playback (native queue / worker)
 └── tts.py          # Piper voice loading + content-hash cache
 ```
@@ -745,8 +835,8 @@ Hardening ideas for when this gets picked back up:
   in `controller.py`.
 - **TTS cache eviction** (LRU or age-based) so `/tmp/mcp-sonos-audio/`
   doesn't grow forever.
-- **Authenticated audio host** so the served files aren't readable by
-  anyone on the LAN. Bearer token in URL is enough.
+- **Authenticated audio host** so speech and songs aren't fetchable by
+  anyone on the LAN who knows the URL.
 - **Multi-household support** — current code assumes one Sonos system
   per process. Multiple households would need scoping.
 

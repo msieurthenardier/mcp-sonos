@@ -9,8 +9,8 @@ control via SoCo's UPnP. It runs as an always-on service: Streamable HTTP
 with a required bearer token, packaged with Caddy (HTTPS) in Docker
 Compose. There is no stdio transport. Tools span discovery, transport, volume,
 grouping, TTS announcements, maintenance (reboot), live-radio streaming
-(`play_stream`), web-page playlist extraction (`playlist_from_page`), and
-in-memory playlists. Designed to be
+(`play_stream`), web-page playlist extraction (`playlist_from_page`), a music
+library over read-only folders, and in-memory playlists. Designed to be
 driven by an agentic system, not a human CLI.
 
 ## Commands
@@ -74,6 +74,7 @@ per process. Owns:
 - Cached speaker list (30 s TTL, refreshed lazily by `_speakers_fresh`)
 - The audio HTTP host (started at init, lives for the process)
 - The TTS cache directory
+- The `MusicLibrary` (music folder settings and index, `library.py`)
 - The `PlaylistManager`
 
 The controller doesn't own every process-wide cache, though — it's the
@@ -210,10 +211,40 @@ crash `int()`/`float()` parsing at import. Mount folders, not single files.
 `HOST_IP` is mandatory (speaker URLs, scan network, certificate address).
 
 **`mcp_sonos/audio_host.py`** — persistent threaded HTTP server. Sonos
-plays HTTP URIs, not local paths, so we host the TTS cache (and any
-`play_file`-staged files) on a port in 8000-8999. Range is pinned
-because the Windows Firewall rule guarding inbound traffic into WSL2
-covers exactly that range — don't widen without updating the rule.
+plays HTTP URIs, not local paths, so we host audio on a port in
+8000-8999. The port range is pinned because the Windows Firewall rule
+guarding inbound traffic into WSL2 covers exactly that range — don't widen
+without updating the rule. Two URL kinds share one response path (single
+`Range` requests, `HEAD`, explicit content types, 60 s socket timeout,
+HTTP/1.0, silent disconnects): `/<name>` is the TTS cache, and
+`/m/<random id>.<ext>` is a file registered with `AudioHost.register(path)`,
+served from where it is, never copied. Ids last until restart. A registered
+file must still resolve inside a music folder on every request (the check,
+`MusicLibrary.contains`, is injected). The registry has its own lock, shared
+by tool and request threads.
+
+**`mcp_sonos/_tags.py`** — leaf, standard library only. `read_tags(path)`
+reads tags and duration of MP3, FLAC, WAV, M4A, and OGG by content. Files
+are untrusted: lengths are checked, sizes and loops bounded, pictures
+skipped; it never raises, returning what it read plus an `error` note.
+
+**`mcp_sonos/library.py`** — the music folders. The only copy of folder
+settings (`parse_roots`, from `AUDIO_MEDIA_ROOT`, an `os.pathsep` list;
+`MEDIA_DIR*` only name the Compose mounts `/media`, `/media2`...),
+containment (`locate`/`contains`), `AUDIO_EXTENSIONS`, and `MusicLibrary`,
+the in-memory index owned by `SonosController`. `__init__` never scans;
+`server.main()` calls `library.start()`. **Freshness**: a scan also starts
+on a browsing call when the last one finished over 60 s ago, and on
+`folders(refresh=True)`; a call waits up to 10 s, then answers from the last
+complete index with `scanning: true` (before the first one completes, with
+partial results and a `note`). `album()` (used when adding) needs a complete
+index (`LibraryScanning` otherwise), rescans once for an unknown id, and
+refuses an album with a vanished song; `get_albums()` does the same for a
+batch with one wait and one rescan, and its errors carry `album_id`. `song()` never waits: it reads an
+unindexed or changed file directly. **Locking**: one `Condition` guards the
+scan counters, the published snapshot, and the running scan's results; no
+file I/O happens under it. One scan at a time, eight daemon reader threads,
+each completed scan publishing a new immutable snapshot.
 
 **`mcp_sonos/playlists.py`** — in-memory named playlists with a
 two-engine playback system.
@@ -241,10 +272,22 @@ Routing rule: `any_mcp_hosted(urls, host_ip, audio_port)` returns
 `True` → worker engine; all-external (or coordinates unknown) →
 native-queue engine (or worker fallback if coordinates unknown).
 
-### Item kinds and voice items
+### Item kinds, voice items, and library items
 
 A `PlaylistItem` is a *track* (`url`) or a *voice* item (`text`);
-`to_dict()` reports `kind` ("track"/"voice") and, for voice, `text`. A
+`to_dict()` reports `kind` ("track"/"voice") and, for voice, `text`.
+
+An add request names exactly one of `url`, `text`, `file` (a library path),
+or `album` (an `album_id`; expands in place into one track per song, each a
+new object, `title` not allowed). Songs are ordinary tracks with optional
+`artist`, `album`, `duration`, and `file`, left out of `to_dict()` when empty
+so other items' responses are unchanged. `_append` runs, all outside
+`self._lock`: shape validation of every item, then `_resolve_songs`
+(`library.song` per file, one `library.get_albums` for all albums, so a batch
+shares one wait and one rescan; cap `MAX_SONGS_PER_ADD` = 500), then speech
+synthesis, then `register_file` for each song. Any failure leaves the
+playlist unchanged and names `items[i]`. Library songs have MCP-hosted URLs,
+so they run on the worker engine. A
 voice item is synthesized at add time (outside `self._lock`, via the
 injected `synthesize_voice`, the same Piper -> TTS cache -> audio-host-URL
 pipeline `say` uses) and stores the hosted URL, so routing needs no
@@ -278,7 +321,7 @@ item at index 0.
 
 ### PlaylistManager dependency injection
 
-`PlaylistManager.__init__` takes five parameters:
+`PlaylistManager.__init__` takes seven parameters:
 
 - `resolve_coordinator(name) -> (SoCo, SoCo)` — injected so tests
   don't pull in the full `SonosController`.
@@ -294,6 +337,10 @@ item at index 0.
   URL for voice items. `SonosController` wires it to
   `_synthesize_voice_url`. `None` → adding a voice item raises
   `PlaylistError`.
+- `library: Optional[MusicLibrary]` and
+  `register_file: Optional[Callable[[Path], str]]` — resolve `file`/`album`
+  items and give songs hosted URLs (`AudioHost.register`). Without both,
+  adding one raises `PlaylistError`.
 
 ### Engine discriminator
 
@@ -506,18 +553,15 @@ re-synthesize.
   implementation.
 - **Env vars that can be invalid (paths, ports, etc.)** → parse eagerly at
   `SonosController.__init__`, validate lazily at first use. Example:
-  `AUDIO_MEDIA_ROOT` is read once at init and resolved into
-  `self.media_root: Path | None`; the `is_dir()` check + extension
-  allow-list run on every `play_file` call. Rationale: a misconfigured
-  path doesn't crash the MCP server at import time — the remaining tools
-  keep working, and the affected tool returns a clear error pointing at
-  the env var. Note: this trades startup-fast-fail for graceful
-  degradation; pick accordingly per new env var.
-- **Directory listing stays disabled on the audio host.** `audio_host.py`
-  overrides `list_directory` to return 404 — the host binds `0.0.0.0`
-  unauthenticated on the LAN (firewall-scoped, accepted threat model), and
-  listing would let anyone on the LAN enumerate the staged-file directory.
-  Any refactor of the handler must preserve this guard.
+  `AUDIO_MEDIA_ROOT` is parsed once into `library.roots`; a missing folder
+  only affects scans and `play_file`, which names the env var in its error.
+  A misconfigured path doesn't crash the server — the remaining tools keep
+  working. Note: this trades startup-fast-fail for graceful degradation;
+  pick accordingly per new env var.
+- **The audio host serves only the TTS cache and registered files.** It
+  binds `0.0.0.0` unauthenticated on the LAN (firewall-scoped, accepted
+  threat model): never add listing, or a path that reaches a music folder
+  without `register()`.
 
 ## Versioning
 

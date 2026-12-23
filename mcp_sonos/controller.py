@@ -25,6 +25,7 @@ from ._extract import extract_audio_urls
 from ._retry import with_stale_coord_retry
 from ._urls import validate_http_url
 from .audio_host import AudioHost
+from .library import MusicLibrary, parse_roots
 from .playlists import PlaylistManager
 from .tts import synthesize
 
@@ -230,16 +231,22 @@ def _speaker_dict(speaker: SoCo) -> dict:
 
 
 class SonosController:
-    """Stateful controller: speakers cache + audio host."""
+    """Stateful controller: speakers cache + music library + audio host."""
 
     def __init__(self, cache_dir: Path | None = None, audio_port: int | None = None):
         self.cache_dir = Path(cache_dir or tempfile.gettempdir()) / "mcp-sonos-audio"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._host_ip = sp.lan_host_ip()
-        self.audio = AudioHost(self.cache_dir, host_ip=self._host_ip, port=audio_port)
+        # Folder settings are parsed now and checked when used. No scan starts
+        # here: `server.main()` calls `library.start()`.
+        self.library = MusicLibrary(parse_roots(os.environ))
+        self.audio = AudioHost(
+            self.cache_dir,
+            host_ip=self._host_ip,
+            port=audio_port,
+            contains=self.library.contains,
+        )
         self.audio.start()
-        _mr = os.environ.get("AUDIO_MEDIA_ROOT", "").strip()
-        self.media_root: Path | None = Path(_mr).expanduser().resolve() if _mr else None
         self._speakers: list[SoCo] = []
         self._speakers_ts: float = 0.0
         self.playlists = PlaylistManager(
@@ -248,6 +255,8 @@ class SonosController:
             audio_port=self.audio.port,
             invalidate_speakers_cache=self._invalidate_speakers,
             synthesize_voice=self._synthesize_voice_url,
+            library=self.library,
+            register_file=self.audio.register,
         )
         # Injectable sleep for _say_all topology-settle; defaults to the real
         # time.sleep so production behavior is unchanged.  Tests patch this to
@@ -259,6 +268,35 @@ class SonosController:
         (Piper -> TTS cache -> audio host URL). `synthesize` is looked up as
         a module global at call time so tests can patch it."""
         return self.audio.url_for(synthesize(text, self.cache_dir).name)
+
+    # ---- music library ------------------------------------------------------
+
+    def library_folders(self, refresh: bool = False, *, limit: int = 50, offset: int = 0) -> dict:
+        """Music folders, song counts, scan state, and unreadable files."""
+        return self.library.folders(refresh, limit=limit, offset=offset)
+
+    def library_albums(
+        self,
+        query: str | None = None,
+        artist: str | None = None,
+        genre: str | None = None,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict:
+        return self.library.albums(query, artist, genre, limit=limit, offset=offset)
+
+    def library_songs(
+        self,
+        query: str | None = None,
+        album_id: str | None = None,
+        artist: str | None = None,
+        genre: str | None = None,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict:
+        return self.library.songs(query, album_id, artist, genre, limit=limit, offset=offset)
 
     # ---- discovery / lookup -------------------------------------------------
 
@@ -971,25 +1009,22 @@ class SonosController:
         *,
         detach: bool = True,
     ) -> dict:
-        """Play a local file (path on the MCP host) by staging it to audio host.
+        """Play a file from a music folder, served in place by the audio host.
 
-        Delegates to `play_url`, so the target-set/`detach` contract and
-        queue-resume behavior are identical — see `play_url`.
+        `path` is a library path (`<folder name>/<relative path>`) or an
+        absolute path inside a music folder. Delegates to `play_url`, so the
+        target-set/`detach` contract and queue-resume behavior are identical —
+        see `play_url`.
         """
-        if self.media_root is None:
+        if not self.library.roots:
             raise ValueError("play_file is disabled; set AUDIO_MEDIA_ROOT to enable")
-        if not self.media_root.is_dir():
-            raise ValueError(f"AUDIO_MEDIA_ROOT={self.media_root} does not exist or is not a directory")
-        target = Path(path).expanduser().resolve()
-        if not target.is_relative_to(self.media_root):
-            raise ValueError(f"path {target} is outside AUDIO_MEDIA_ROOT={self.media_root}")
-        if not target.is_file():
-            raise FileNotFoundError(target)
-        if target.suffix.lower() not in {".mp3", ".wav", ".flac", ".m4a", ".ogg"}:
-            raise ValueError(f"unsupported extension {target.suffix!r}; allowed: mp3/wav/flac/m4a/ogg")
-        url = self.audio.stage(target)
-        result = self.play_url(speakers, url, title=title or target.name, detach=detach)
-        result["staged_file"] = str(target)
+        if not any(root.path.is_dir() for root in self.library.roots):
+            missing = os.pathsep.join(str(root.path) for root in self.library.roots)
+            raise ValueError(f"AUDIO_MEDIA_ROOT={missing} does not exist or is not a directory")
+        song = self.library.song(path)
+        url = self.audio.register(song.file)
+        result = self.play_url(speakers, url, title=title or song.title, detach=detach)
+        result["staged_file"] = str(song.file)
         return result
 
     def pause(self, name: str) -> dict:

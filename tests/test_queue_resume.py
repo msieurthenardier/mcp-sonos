@@ -22,6 +22,7 @@ import pytest
 
 from mcp_sonos import controller as controller_mod
 from mcp_sonos.controller import SonosController
+from mcp_sonos.library import MusicLibrary, Root
 from tests._builders import make_speaker_playing_queue
 from tests._fakes import SoCoFake
 
@@ -180,11 +181,11 @@ def test_play_file_inherits_resume(monkeypatch, tmp_path, stub_controller):
     media_root.mkdir()
     audio_file = media_root / "clip.mp3"
     audio_file.write_bytes(b"ID3fake")
-    stub_controller.media_root = media_root
+    stub_controller.library = MusicLibrary([Root("media", media_root.resolve())])
 
-    # Stub audio staging to avoid real HTTP server.
+    # Stub registration: no real HTTP server in this test.
     monkeypatch.setattr(
-        controller_mod.AudioHost, "stage", lambda self, path: "http://test.invalid/staged.mp3"
+        controller_mod.AudioHost, "register", lambda self, path: "http://test.invalid/m/clip.mp3"
     )
 
     stub_controller.play_file(["Kitchen"], str(audio_file), title="file clip")
