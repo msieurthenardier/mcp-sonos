@@ -1,6 +1,6 @@
 # Leg: live-cutover
 
-**Status**: planning
+**Status**: completed
 **Flight**: [Walking Skeleton](../flight.md)
 
 ## Objective
@@ -12,12 +12,12 @@ Run the stack on the operator's PC, prove it on the real speakers, and move this
 - The operator must agree before anything audible plays.
 
 ## Acceptance Criteria
-- [ ] The stack runs under its normal project name with a newly generated token and the PC's LAN IP, following only the README. Any gap in the README is fixed — verify: service healthy, ports 8443 and 8765 published
-- [ ] The voice model is on the stack's voices volume — verify: one in-container synthesis
-- [ ] `/mission-control:behavior-test https-service-endpoint` passes, with the operator confirming the announcement was audible
-- [ ] Claude Code accepts the private certificate — verify: a second, temporary server entry shows Connected while the stdio entry stays in place
-- [ ] `.mcp.json` uses the endpoint, and a new Claude Code session lists the five speakers through it — verify: operator starts a session
-- [ ] No token or certificate appears in `git status` or in any committed file
+- [x] The stack runs under its normal project name with a newly generated token and the PC's LAN IP, following only the README. Any gap in the README is fixed — verify: service healthy, ports 8443 and 8765 published
+- [x] The voice model is on the stack's voices volume — verify: one in-container synthesis
+- [x] `/mission-control:behavior-test https-service-endpoint` passes, with the operator confirming the announcement was audible
+- [x] Claude Code accepts the private certificate — verify: a second, temporary server entry shows Connected while the stdio entry stays in place
+- [x] `.mcp.json` uses the endpoint, and a new Claude Code session lists the five speakers through it — verify: operator starts a session
+- [x] No token or certificate appears in `git status` or in any committed file
 - [ ] *(Optional, needs a second LAN device)* Step 11 of the behavior test passes. Otherwise the mission's "client on the LAN" criterion stays open.
 
 ## Implementation Guidance

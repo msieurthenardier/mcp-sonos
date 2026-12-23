@@ -1,13 +1,13 @@
 # Flight: Walking Skeleton
 
-**Status**: in-flight
+**Status**: landed
 **Mission**: [Always-On Sonos Service](../../mission.md)
 
 ## Contributing to Criteria
 - [ ] An MCP client on the LAN connects over HTTPS with a valid token, and can list and control the real speakers
-- [ ] Requests with a missing or wrong token are refused, and the service refuses to start with no token configured
-- [ ] The containerized service finds the speakers, and they audibly play audio it hosts, including announcements
-- [ ] stdio is gone, and the docs take a user from a clean checkout to a connected client, including migration from the stdio setup
+- [x] Requests with a missing or wrong token are refused, and the service refuses to start with no token configured
+- [x] The containerized service finds the speakers, and they audibly play audio it hosts, including announcements
+- [x] stdio is gone, and the docs take a user from a clean checkout to a connected client, including migration from the stdio setup
 
 ---
 
@@ -23,7 +23,7 @@ use and long calls belong to Flight 2; durable state and recovery to Flight 3.
 - [x] Can speakers fetch audio from a container here? → Bridge networking
 - [x] Can clients trust a private certificate for a bare IP? → TLS
 - [x] How are clients authenticated? → Token
-- [ ] Does Claude Code itself accept the private CA through `NODE_EXTRA_CA_CERTS`? Node 22 does (probed). Checked in leg 2, before the stdio config is replaced.
+- [x] Does Claude Code itself accept the private CA through `NODE_EXTRA_CA_CERTS`? Yes (2.1.355, leg 2). Node 22 does (probed). Checked in leg 2, before the stdio config is replaced.
 
 ### Design Decisions
 
@@ -76,8 +76,8 @@ use and long calls belong to Flight 2; durable state and recovery to Flight 3.
 - [x] WSL reaches a container's published port on the PC's own LAN IP (probed)
 - [x] Containers have outbound internet access for the first voice download (about 60 MB)
 - [x] `uvx`-pinned stdio server connects in Claude Code, before leg 1 starts
-- [ ] Operator: DHCP reservation for `192.168.86.37`. Needed before the mission ends, not blocking this flight while the address is unchanged.
-- [ ] Operator available for the audible check in leg 2
+- [x] Operator: DHCP reservation for `192.168.86.37` (operator reports it set in the router, 2026-12-23; not yet tested across a PC restart)
+- [x] Operator available for the audible check in leg 2
 
 ---
 
@@ -104,7 +104,7 @@ worker-thread dispatch already undermines.
 > **Note:** These are tentative suggestions, not commitments. Legs are planned and created one at a time as the flight progresses. This list will evolve based on discoveries during implementation.
 
 - [x] `https-service-container` - Authenticated HTTP server replacing stdio, image, Compose stack with TLS, tests, version, setup and migration docs. Includes building the image and reaching an authenticated tool list through Caddy, without driving speakers
-- [ ] `live-cutover` - Run the stack on this PC, pass the behavior test with the operator listening, then switch `.mcp.json` from the pinned stdio version to the endpoint, keeping the pinned entry until Claude Code is confirmed connected
+- [x] `live-cutover` - Run the stack on this PC, pass the behavior test with the operator listening, then switch `.mcp.json` from the pinned stdio version to the endpoint, keeping the pinned entry until Claude Code is confirmed connected
 
 ---
 

@@ -3,7 +3,7 @@
 **Slug**: `https-service-endpoint`
 **Status**: draft
 **Created**: 2026-12-22
-**Last Run**: never
+**Last Run**: 2026-12-22 (pass)
 
 ## Intent
 Verifies that the containerized service is reachable over trusted HTTPS, refuses
@@ -35,9 +35,9 @@ last step proves access from another device.
 | 5 | Connect the MCP client with the valid token. List tools, then call `list_speakers`. | The client connects. Exactly Dining Room, Fireplace Room, Kitchen, Lounge, and Patio are listed, none with an `error`. |
 | 6 | Through the client, set Patio's volume to 15. Read it via SoCo. | SoCo reports 15. |
 | 7 | Run one script that calls `say` on Patio through the client, with a sentence lasting at least 5 seconds, while a parallel thread polls Patio via SoCo every 0.5 s. | Patio reaches PLAYING with a URI at `HOST_IP:8765`, and its position advances. The call returns without error. The operator confirms the speech was audible. |
-| 8 | Recreate both containers with `docker compose up -d --force-recreate`. When healthy, call `list_speakers` again from the same client configuration. | The call succeeds with the same five speakers and no certificate or token change. |
+| 8 | Count the token's occurrences in both services' logs without printing it, because recreating discards them. Then recreate both containers with `docker compose up -d --force-recreate`. When healthy, call `list_speakers` again from the same client configuration. | The call succeeds with the same five speakers and no certificate or token change. |
 | 9 | Run a one-off service container with an empty token path: `docker compose run --rm --no-deps -e MCP_TOKEN_FILE= <service>`. | It exits non-zero with an error naming the missing token setting. |
-| 10 | Restore Patio's recorded volume. Search the service and proxy logs for the token without printing it. | Volume matches step 1. The token has zero matches. |
+| 10 | Restore Patio's recorded volume. Search the service and proxy logs for the token without printing it. | Volume matches step 1. The token has zero matches, here and in the count from step 8. |
 | 11 | *(Optional, needs a second LAN device.)* From that device, request `https://HOST_IP:8443/mcp` with the root certificate trusted and no token. | 401, proving the endpoint is reachable from outside the PC. |
 
 ## Out of Scope

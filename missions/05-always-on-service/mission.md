@@ -36,15 +36,15 @@ this, but it breaks assumptions the code relies on:
 
 ## Success Criteria
 - [ ] An MCP client on the LAN connects over HTTPS with a valid token, and can list and control the real speakers *(behavior-test-backed)*
-- [ ] Requests with a missing or wrong token are refused, and the service refuses to start with no token configured
+- [x] Requests with a missing or wrong token are refused, and the service refuses to start with no token configured
 - [ ] With several clients connected, conflicting calls never corrupt grouping or playlist state *(behavior-test-backed)*
 - [ ] A stop, pause, or volume call takes effect while another client's clip or announcement is playing; a stop or pause also cancels any pending queue resume, and a stop that did not stop anything is never reported as success *(behavior-test-backed)*
 - [ ] No tool call depends on an HTTP request staying open for the length of a long clip or stream
-- [ ] The containerized service finds the speakers, and they audibly play audio it hosts, including announcements *(behavior-test-backed)*
+- [x] The containerized service finds the speakers, and they audibly play audio it hosts, including announcements *(behavior-test-backed)*
 - [ ] The service comes back unattended after a crash or a container-engine restart, and reports whether it is healthy
 - [ ] After a restart, saved playlists (voice items included) are intact, and one that was playing is playing again, without duplicating or interrupting playback that continued on the speakers or that someone else has since started *(behavior-test-backed)*
 - [ ] Disk use by generated speech and staged files is bounded, and eviction never breaks a saved playlist
-- [ ] stdio is gone, and the docs take a user from a clean checkout to a connected client, including migration from the stdio setup
+- [x] stdio is gone, and the docs take a user from a clean checkout to a connected client, including migration from the stdio setup
 
 ## Stakeholders
 - **Operator**: one dependable endpoint in place of per-session processes.
@@ -91,7 +91,7 @@ this, but it breaks assumptions the code relies on:
 
 > **Note:** These are tentative suggestions, not commitments. Flights are planned and created one at a time as work progresses. This list will evolve based on discoveries during implementation.
 
-- [ ] Flight 1: [Walking skeleton](flights/01-walking-skeleton/flight.md). A containerized service offering authenticated HTTPS to a LAN client, with stdio removed
+- [x] Flight 1: [Walking skeleton](flights/01-walking-skeleton/flight.md). A containerized service offering authenticated HTTPS to a LAN client, with stdio removed
 - [ ] Flight 2: Shared control. Safe concurrent clients, non-blocking playback, stop/pause/resume semantics, both Known Issues
 - [ ] Flight 3: Durability. Saved playlists, resume after restart, bounded storage, unattended recovery, migration docs, full real-speaker verification
 - [ ] Flight 4 *(optional)*: Alignment. Hands-on session connecting real clients and tuning behavior together
