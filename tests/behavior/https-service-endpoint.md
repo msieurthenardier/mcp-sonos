@@ -1,7 +1,7 @@
 # Behavior Test: HTTPS Service Endpoint
 
 **Slug**: `https-service-endpoint`
-**Status**: draft
+**Status**: active
 **Created**: 2026-12-22
 **Last Run**: 2026-12-22 (pass)
 
@@ -9,8 +9,9 @@
 Verifies that the containerized service is reachable over trusted HTTPS, refuses
 unauthorized callers, finds the real household, and hosts audio the speakers can
 fetch. Unit tests cannot show Docker port publishing, certificate trust, or a real
-speaker fetching from a container. Client steps run on the PC, so only the optional
-last step proves access from another device.
+speaker fetching from a container. Client steps run on the PC (from WSL, except
+step 10 from Windows), so only the optional last step proves access from another
+device.
 
 ## Preconditions
 - The Compose stack is running, with `HOST_IP` set to the PC's LAN IP.
@@ -18,9 +19,10 @@ last step proves access from another device.
 - The voice model is already on this stack's voices volume, primed by running `mcp_sonos.tts.synthesize` once in the service container, so step 7 does not include its download.
 - The household is on. Patio is idle and ungrouped. *Active check*: step 1.
 - The operator is present to confirm the announcement is audible.
+- For step 10, the root certificate is trusted in the Windows user store. The step is skipped on a host that is not WSL2.
 
 ## Observables Required
-- http (status codes and MCP results, via curl and a FastMCP HTTP client that trusts the exported certificate)
+- http (status codes and MCP results, via curl and a FastMCP HTTP client that trusts the exported certificate, and `curl.exe` with the Windows user store in step 10)
 - speaker state (transport state, URI, position, volume, via SoCo from the host venv, independent of the service)
 - shell (container state and logs, via Bash)
 
@@ -37,8 +39,9 @@ last step proves access from another device.
 | 7 | Run one script that calls `say` on Patio through the client, with a sentence lasting at least 5 seconds, while a parallel thread polls Patio via SoCo every 0.5 s. | Patio reaches PLAYING with a URI at `HOST_IP:8765`, and its position advances. The call returns without error. The operator confirms the speech was audible. |
 | 8 | Count the token's occurrences in both services' logs without printing it, because recreating discards them. Then recreate both containers with `docker compose up -d --force-recreate`. When healthy, call `list_speakers` again from the same client configuration. | The call succeeds with the same five speakers and no certificate or token change. |
 | 9 | Run a one-off service container with an empty token path: `docker compose run --rm --no-deps -e MCP_TOKEN_FILE= <service>`. | It exits non-zero with an error naming the missing token setting. |
-| 10 | Restore Patio's recorded volume. Search the service and proxy logs for the token without printing it. | Volume matches step 1. The token has zero matches, here and in the count from step 8. |
-| 11 | *(Optional, needs a second LAN device.)* From that device, request `https://HOST_IP:8443/mcp` with the root certificate trusted and no token. | 401, proving the endpoint is reachable from outside the PC. |
+| 10 | From Windows on the same PC, use `curl.exe --ssl-revoke-best-effort` to POST an MCP request to `https://localhost:8443/mcp` with no token, then to call `list_speakers` with the token, feeding the `Authorization` header through standard input (`-H @-`) so the token is not on a command line or in evidence. | Without the token, 401. With it, 200 and the same five speakers as step 5. Certificate verification is never disabled. |
+| 11 | Restore Patio's recorded volume. Search the service and proxy logs for the token without printing it. | Volume matches step 1. The token has zero matches, here and in the count from step 8. |
+| 12 | *(Optional, needs a second LAN device.)* From that device, POST an MCP request to `https://HOST_IP:8443/mcp` with the root certificate trusted and no token. | 401, proving the endpoint is reachable from outside the PC. |
 
 ## Out of Scope
 - Concurrent clients, stopping during playback, and long calls (Flight 2).
