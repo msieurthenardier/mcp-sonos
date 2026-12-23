@@ -5,7 +5,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 An MCP server (FastMCP) that exposes a Sonos household for local LAN
-control via SoCo's UPnP. Tools span discovery, transport, volume,
+control via SoCo's UPnP. It runs as an always-on service: Streamable HTTP
+with a required bearer token, packaged with Caddy (HTTPS) in Docker
+Compose. There is no stdio transport. Tools span discovery, transport, volume,
 grouping, TTS announcements, maintenance (reboot), live-radio streaming
 (`play_stream`), web-page playlist extraction (`playlist_from_page`), and
 in-memory playlists. Designed to be
@@ -17,16 +19,19 @@ driven by an agentic system, not a human CLI.
 # One-time setup
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 
-# Run the MCP server (stdio transport — for an agent to spawn)
-.venv/bin/python -m mcp_sonos.server
-# Or via uvx without a local checkout:
-uvx --from git+https://github.com/msieurthenardier/mcp-sonos mcp-sonos
+# Run the MCP server from source (plain HTTP on 127.0.0.1:9100/mcp; a token
+# file is required; .env is not read)
+MCP_TOKEN_FILE=secrets/token .venv/bin/python -m mcp_sonos.server
+
+# Run the service (needs HOST_IP in .env and secrets/token; see README)
+docker compose up -d --build
+docker compose config                     # sanity check on compose changes
 
 # Hardware-free unit suite (tests/) — run this first, on every change
 .venv/bin/python -m pytest -q
 
 # Smoke tests against real hardware (in-process FastMCP Client; same
-# code path the agent uses, no stdio in the middle). Need a reachable
+# code path the agent uses, no network transport in the middle). Need a reachable
 # Sonos household on the LAN. Discovery is zero-config (seeds -> bounded
 # scan -> SSDP), so no env var is required; set SONOS_IPS=ip1,ip2,... first
 # if this host's default scan/SSDP can't reach the household.
@@ -56,8 +61,13 @@ Two layers, deliberately.
 **`mcp_sonos/server.py`** is a thin wrapper. Each `@mcp.tool` function
 does input validation via Pydantic `Annotated[..., Field(...)]`, then
 delegates to `controller`. **Never put business logic in `server.py`** —
-the controller is testable standalone (no MCP, no stdio) and any new
-behavior belongs there.
+the controller is testable standalone (no MCP, no transport) and any new
+behavior belongs there. `server.py` also owns the process wiring: the
+unauthenticated `/healthz` route (liveness only, registered once at
+import) and `main()`, which loads the token and bind address through
+`_startup.py` **before** building the controller, attaches the verifier to
+`mcp.auth`, and runs stateless Streamable HTTP. `mcp` is module-global, so
+tests that set `mcp.auth` or register tools on it must restore it.
 
 **`mcp_sonos/controller.py`** owns the `SonosController` — singleton
 per process. Owns:
@@ -72,11 +82,11 @@ first state-ownership pattern in this codebase, not the only one.
 the IPs from the last successful `discover_speakers()` call, replaced
 wholesale on each success and left untouched when a call raises
 `NoSpeakersFound` (test-only reset via `_reset_learned_seeds()`). Its
-safety rests on one invariant: only one discovery runs at a time, which
-holds today because stdio transport plus synchronous tool handling
-serialize every MCP call. A transport or concurrency change that breaks
-that serialization must revisit this — either add a lock or move the
-state into the controller.
+safety rests on one invariant: only one discovery runs at a time.
+**Nothing enforces that today**: the HTTP server runs synchronous tools on
+worker threads, so calls can run concurrently. The invariant is unprotected
+until Flight 2 of the always-on-service mission, which must add a lock or
+move the state into the controller.
 
 Three helpers in `controller.py` are non-obvious but load-bearing:
 - `_coordinator_of(speaker)` — returns the speaker itself if SoCo
@@ -186,6 +196,19 @@ decision if you're touching this.
   poll-with-timeout. It passed leg 3's hardware run as-is and was left
   unchanged — `_on_coordinator` was not retrofitted onto `say()`.
 
+**`mcp_sonos/_startup.py`** — cycle-free leaf module: reads the token from
+`MCP_TOKEN_FILE` (refusing unset, unreadable, anything but printable non-space ASCII, or under 32
+characters, without ever echoing content), `BearerTokenVerifier`
+(constant-time comparison), and `MCP_HOST`/`MCP_PORT`.
+
+**Deployment** (`Dockerfile`, `compose.yaml`, `caddy/Caddyfile`): bridge
+networking; only 8443 (Caddy, TLS 1.3, proxies `/mcp` only) and 8765 (audio
+host) are published. `.dockerignore` is an allow-list: a new file the image
+needs must be added there. Optional variables are passed through in
+Compose's name-only form (`- VAR`); `${VAR:-}` would set empty strings, which
+crash `int()`/`float()` parsing at import. Mount folders, not single files.
+`HOST_IP` is mandatory (speaker URLs, scan network, certificate address).
+
 **`mcp_sonos/audio_host.py`** — persistent threaded HTTP server. Sonos
 plays HTTP URIs, not local paths, so we host the TTS cache (and any
 `play_file`-staged files) on a port in 8000-8999. Range is pinned
@@ -203,7 +226,7 @@ two-engine playback system.
   playlist URLs are external (not served by this MCP process's audio
   HTTP server). Items are bulk-loaded into the hardware queue via
   `add_multiple_to_queue`. The speaker handles track advancement;
-  playback survives an MCP restart or reap. Control tools
+  playback survives a server restart. Control tools
   (`playlist_status`, `playlist_next`, `playlist_previous`,
   `playlist_stop`) drive the live coordinator directly after a reap
   (post-reap identity: tools act on whatever the coordinator is
@@ -408,6 +431,9 @@ re-synthesize.
   scanned network. When every stage comes up empty, discovery raises
   `NoSpeakersFound` (a `RuntimeError`) naming what was tried (including
   any learned seeds) and what env var to set — never an empty list.
+- **SSDP does not work from the Compose stack** (bridge networking);
+  discovery uses seeds or the `HOST_IP`-derived scan. Requests arrive from
+  the Docker gateway, so source addresses identify nothing.
 - **WSL2 needs both mirrored networking AND a Windows Firewall
   inbound rule** (TCP 8000-8999 from your LAN CIDR). See README's
   "WSL2 specifics" section for the exact PowerShell. Without the
@@ -456,7 +482,7 @@ re-synthesize.
   expiry deliberately does NOT call it — that path is already past the 5s
   window, so clearing would be wasted work.
 - New env vars → document in README's Configuration table AND
-  `.env.example`.
+  `.env.example`, and add to `compose.yaml`'s `environment` list.
 - POC scripts in `poc/` are historical; they use Piper via a thin
   re-export wrapper. They still run but aren't the primary surface.
 - README's Roadmap section is the punch list for what to harden next.

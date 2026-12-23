@@ -47,3 +47,11 @@ Thumbs.db
 *.onnx
 *.onnx.json
 voices/
+
+# Access token and exported root certificates (never commit)
+secrets/
+certs/
+
+# Optional play_file media folder: keep the empty folder only
+media/*
+!media/.gitkeep

@@ -1,0 +1,27 @@
+{
+	# Clients send no server name when connecting to a bare IP.
+	default_sni {$HOST_IP}
+	auto_https disable_redirects
+	skip_install_trust
+	servers {
+		# Only TCP is published, so no HTTP/3.
+		protocols h1 h2
+	}
+}
+
+# localhost is for Windows clients on a WSL2 host: with mirrored networking
+# they time out on HOST_IP but reach the published port through localhost.
+https://{$HOST_IP}:8443, https://localhost:8443 {
+	tls internal {
+		protocols tls1.3
+	}
+
+	handle /mcp {
+		reverse_proxy sonos:9100
+	}
+
+	# Everything else, including /healthz and /.well-known/*.
+	handle {
+		respond 404
+	}
+}

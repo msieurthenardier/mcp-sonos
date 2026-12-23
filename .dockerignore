@@ -1,0 +1,8 @@
+# Allow-list: only what the package build needs reaches the build context, so
+# .git, .env, .mcp.json, secrets/ and certs/ can never end up in the image.
+*
+!pyproject.toml
+!README.md
+!mcp_sonos
+**/__pycache__
+**/*.py[cod]

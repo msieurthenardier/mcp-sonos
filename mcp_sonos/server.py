@@ -1,8 +1,8 @@
 """FastMCP server exposing Sonos control as MCP tools.
 
-Run as a stand-alone MCP server (stdio):
+Run as a stand-alone MCP server over Streamable HTTP:
 
-    python -m mcp_sonos.server
+    MCP_TOKEN_FILE=/path/to/token python -m mcp_sonos.server
 
 Or import `mcp` and run programmatically.
 """
@@ -13,8 +13,11 @@ from typing import Annotated
 
 from fastmcp import FastMCP
 from pydantic import AfterValidator, Field
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse
 
 from . import __version__
+from ._startup import BearerTokenVerifier, StartupError, bind_address, load_token
 from ._urls import validate_http_url
 from .controller import SonosController
 from .playlists import MAX_VOICE_TEXT_CHARS
@@ -32,6 +35,13 @@ mcp = FastMCP(
         "every speaker."
     ),
 )
+
+
+# Registered once, at import, so repeated `register_tools` calls never stack
+# routes. Custom routes are not behind the token: liveness only, no data.
+@mcp.custom_route("/healthz", methods=["GET"])
+async def healthz(request: Request) -> PlainTextResponse:
+    return PlainTextResponse("ok")
 
 
 SpeakerName = Annotated[
@@ -526,10 +536,19 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
 
 
 def main() -> None:
+    # Settings are checked before the controller exists, so a bad one stops
+    # startup before any port opens.
+    try:
+        token = load_token()
+        host, port = bind_address()
+    except StartupError as e:
+        raise SystemExit(f"mcp-sonos: {e}") from None
     # One controller per process. Audio HTTP server starts on instantiation.
     controller = SonosController()
     register_tools(mcp, controller)
-    mcp.run()  # stdio transport by default
+    mcp.auth = BearerTokenVerifier(token)
+    # Stateless: no tool uses MCP session state, and clients survive restarts.
+    mcp.run(transport="http", host=host, port=port, stateless_http=True)
 
 
 if __name__ == "__main__":
