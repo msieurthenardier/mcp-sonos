@@ -9,7 +9,9 @@
 	}
 }
 
-https://{$HOST_IP}:8443 {
+# localhost is for Windows clients on a WSL2 host: with mirrored networking
+# they time out on HOST_IP but reach the published port through localhost.
+https://{$HOST_IP}:8443, https://localhost:8443 {
 	tls internal {
 		protocols tls1.3
 	}

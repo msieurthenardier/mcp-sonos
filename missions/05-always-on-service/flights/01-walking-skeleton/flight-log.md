@@ -58,3 +58,5 @@
 - Squawk 0012 predates this flight and was left open rather than fixed here. It belongs with the pause, stop and resume work in Flight 02.
 - Landed with the second-device check open: the leg marks it optional, and the mission criterion stays unchecked until it is done.
 - Rollback: pin `.mcp.json` to `uvx` at commit `89b35b1` again and run `docker compose down`, keeping volumes.
+- After landing, the operator connected a Windows client on the same PC. Windows times out on `HOST_IP` under mirrored networking, which leg 02 never tested. Fixed by adding `localhost` to the Caddy site and a README note; reviewed with no blocking issues. Verified over HTTPS: 401 without a token from Windows using its own certificate store, and `list_speakers` through both addresses from WSL.
+- The operator's phone reached the endpoint (certificate warning shown), so it is reachable from another device. An authenticated client on a second device is still untested.

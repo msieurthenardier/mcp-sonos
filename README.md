@@ -155,8 +155,13 @@ Then add the server to `.mcp.json`:
 }
 ```
 
-Use the `HOST_IP` address in the URL, even on the same machine: the
-certificate is issued for that address only.
+Use the `HOST_IP` address in the URL, even on the same machine. The exception
+is a client running in Windows on the same PC as a WSL2 stack, where `HOST_IP`
+can time out: use `https://localhost:8443/mcp` (`127.0.0.1` fails certificate
+verification). Copy `certs/root.crt` from WSL to a Windows folder first. For
+programs that use the Windows certificate store, run the `certutil` command from
+step 3 there. For Claude Code and other Node programs, set `NODE_EXTRA_CA_CERTS`
+in the Windows environment to the copied file.
 
 ### Connecting from another device
 
