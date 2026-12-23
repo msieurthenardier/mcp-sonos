@@ -85,7 +85,7 @@ this, but it breaks assumptions the code relies on:
 
 ## Known Issues
 - [ ] Within about 5 s of a regroup, `resume`, `next_track`, and `previous_track` can falsely raise `SoCoSlaveException`, while `pause`, `stop`, and `playlist_stop` swallow it, so a stop can silently do nothing (extends the Mission 04 debrief item, High).
-- [ ] The audio host uses a single-threaded `HTTPServer` although documented as threaded, so one slow speaker fetch can block others.
+- [x] The audio host uses a single-threaded `HTTPServer` although documented as threaded, so one slow speaker fetch can block others. Fixed in [Sortie 02](../../sorties/02-music-library/flight.md).
 
 ## Flights
 

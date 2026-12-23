@@ -3,7 +3,7 @@
 **Sortie**: [Music Library](flight.md)
 
 ## Summary
-In flight since 2026-12-23.
+Landed 2026-12-23. All charter criteria met; released as 1.1.0.
 
 ---
 
@@ -143,9 +143,10 @@ Full suite: 373 passed in 11.6 s. Files touched: `mcp_sonos/_tags.py`, `mcp_sono
 
 - Live service rebuilt at 1.1.0 with a music folder set: healthy, five speakers, token and certificate unchanged. The operator waived the rollback image and playlist preservation ("fix forward").
 - The operator's playlist was rebuilt with the same 17 items. Its 12 songs now come from the library, not a separate web server.
-- Behavior test: 8 of 9 passed, 1 open until the operator confirms the speech specifically ([run](../../tests/behavior/music-library-playback/runs/2026-12-23-21-04-50.md)).
+- Behavior test: 9 of 9 passed, the last settled by the operator's listening session ([run](../../tests/behavior/music-library-playback/runs/2026-12-23-21-04-50.md)).
 - Formats, 3 s tones on Kitchen (ZP120, firmware 86.12): MP3, FLAC 44.1/16 and 48/24, WAV 44.1/16, AAC, ALAC, and Ogg Vorbis played. FLAC and WAV at 96/24 and Ogg Opus were refused. Results come from the speaker's own status. The operator did not hear those tones (about -24 dB at volume 15). Louder MP3 and Vorbis tones at volume 26 were then played, and the operator heard it.
 - Once during the format check Kitchen refused connections for some seconds. Its restart counter did not change on a repeat, and the same file then played, so it was a network blip, cause unknown.
+- Listening session: the operator played the 17-item playlist from their own client and accepted it: "working well".
 - Fix from the run: `library_folders` paging key renamed to `unreadable_total`.
 
 ### Fixes from the live run (leg 03)

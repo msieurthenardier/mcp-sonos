@@ -1,7 +1,7 @@
 # Behavior Test: Music Library Playback
 
 **Slug**: `music-library-playback`
-**Status**: draft
+**Status**: active
 **Created**: 2026-12-23
 **Last Run**: 2026-12-23-21-04-50
 

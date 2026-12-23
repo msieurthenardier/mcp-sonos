@@ -1,6 +1,6 @@
 # Sortie: Music Library
 
-**Status**: in-flight
+**Status**: landed
 
 ## Charter
 
@@ -14,10 +14,10 @@ Windows Firewall blocks. The service already reaches the speakers, so it should
 serve the music too.
 
 ### Success Criteria
-- [ ] The agent can browse and search every configured folder by tag (artist, album, title, genre). Unset, empty, or missing folders do not stop the service.
-- [ ] One request builds a playlist from whole albums, single songs, and DJ segments. Albums play in disc and track order.
-- [ ] A real album with DJ segments plays in order on a real speaker, with every item served by this service *(behavior-test-backed: `music-library-playback`)*
-- [ ] Two songs with the same filename are never mixed up, and one speaker's download does not hold up another's.
+- [x] The agent can browse and search every configured folder by tag (artist, album, title, genre). Unset, empty, or missing folders do not stop the service.
+- [x] One request builds a playlist from whole albums, single songs, and DJ segments. Albums play in disc and track order.
+- [x] A real album with DJ segments plays in order on a real speaker, with every item served by this service *(behavior-test-backed: `music-library-playback`)*
+- [x] Two songs with the same filename are never mixed up, and one speaker's download does not hold up another's.
 
 ### Constraints
 - Music folders are read-only.
@@ -185,8 +185,8 @@ keys, and takes its default title from the tags.
       seeking, a 47 s pause past a 30 s socket timeout, resuming, and the natural end all
       worked, on HTTP/1.0 and 1.1 alike. The speaker reported the exact URL it was sent, and
       the title, artist, and album from the file itself, so no metadata work is needed
-- [ ] A music folder is set in the live `.env` (it has only `HOST_IP` today), before leg 03
-- [ ] The live playlist is saved before a rebuild and rebuilt after it from its texts and files, because hosted URLs do not survive one
+- [x] A music folder is set in the live `.env` (it has only `HOST_IP` today), before leg 03
+- [x] The live playlist is saved before a rebuild and rebuilt after it from its texts and files, because hosted URLs do not survive one
 
 ---
 
@@ -205,7 +205,7 @@ with other settings, roots are parsed at startup and checked when used.
 
 - [x] `library-core` - Folder settings, Compose mounts, and the threaded audio host with registered files; `play_file` moves over and `stage()` goes, with the tests that patch it; then the tag reader and index
 - [x] `library-tools` - Three tools, `file` and `album` playlist items, README (folders, migration, threat model, agent prompt), CLAUDE.md, version 1.1.0
-- [ ] `hat-and-alignment` - Rebuild the live service, run the behavior test, then a listening session from the user's client with fixes
+- [x] `hat-and-alignment` - Rebuild the live service, run the behavior test, then a listening session from the user's client with fixes
 
 ---
 
