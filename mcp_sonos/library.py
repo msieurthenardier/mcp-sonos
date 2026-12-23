@@ -620,13 +620,13 @@ class MusicLibrary:
         return items[offset : offset + limit]
 
     def folders(self, refresh: bool = False, *, limit: int = DEFAULT_PAGE, offset: int = 0) -> dict:
-        """Folder status; `limit`/`offset`/`total` page the unreadable files."""
+        """Folder status; `limit`/`offset`/`unreadable_total` page the unreadable files."""
         snapshot, state = self._current(fresh=refresh)
         page = self._page(snapshot.unreadable, limit, offset)
         return {
             "folders": [dict(f) for f in snapshot.folders],
             "unreadable": [{"path": p, "error": e} for p, e in page],
-            "total": len(snapshot.unreadable),
+            "unreadable_total": len(snapshot.unreadable),
             "limit": limit,
             "offset": offset,
             **state,

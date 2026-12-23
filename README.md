@@ -433,13 +433,12 @@ Read these before you wire the server into an agent — they save real time.
   that — it plays raw audio URLs. (You can still drive Sonos's
   *built-in* music-service integrations via the Sonos app; this MCP
   just doesn't add that capability.)
-- **Supported formats**: MP3 (CBR 128-320 kbps, 44.1 kHz preferred),
-  WAV (8-48 kHz, 16-bit PCM), FLAC, M4A, OGG. Avoid 48 kHz where you can;
-  some older Sonos hardware glitches on it.
-- **Some files are listed but will not play.** Files are sent as they are,
-  with no conversion. A speaker may refuse some of them, such as Opus in OGG,
-  or FLAC or WAV above 48 kHz. In a playlist, a refused song is skipped
-  silently.
+- **Formats.** Files are sent as they are, with no conversion. Measured on a
+  Connect:Amp (ZP120, firmware 86.12, 2026-12-23); other models may differ.
+  - Plays: MP3; FLAC at 44.1 kHz/16-bit and 48 kHz/24-bit; WAV at
+    44.1 kHz/16-bit; AAC and ALAC in M4A; Ogg Vorbis.
+  - Refused: FLAC and WAV at 96 kHz/24-bit; Opus in OGG.
+  - A playlist skips a refused song without an error.
 
 ### Sonos / SoCo limitations
 
@@ -615,7 +614,9 @@ no Sonos cloud involved.
 - Music library (the user's own music folders):
   `library_folders(refresh?)`, `library_albums(query?, artist?, genre?)`,
   `library_songs(query?, album_id?, artist?, genre?)`; all take `limit`
-  (default 50, max 200) and `offset`, and return `total`
+  (default 50, max 200) and `offset`; albums and songs return `total`, and
+  `library_folders` returns `unreadable_total` (its paging covers unreadable
+  files only)
 - Playlists (in-memory, named):
   `playlist_create`, `playlist_add(name, url?, text?, title?, file?, album?)`
   (exactly one of `url`, `text`, `file`, or `album`; `file` is a song `path`,
@@ -750,7 +751,10 @@ no Sonos cloud involved.
     a few seconds and retry. `scanning: true` in a result means it may be
     slightly behind; use `library_folders(refresh=true)` after the user adds
     files. A folder with a `hint` and no songs is probably mistyped in the
-    server's settings: tell the user.
+    server's settings: tell the user. Speakers may not play every file: a
+    Connect:Amp refused 96 kHz FLAC and WAV and Opus in OGG (it played MP3,
+    44.1/48 kHz FLAC, 44.1 kHz WAV, M4A, and Ogg Vorbis). A playlist skips a
+    refused song without an error.
 
 ## What NOT to do
 

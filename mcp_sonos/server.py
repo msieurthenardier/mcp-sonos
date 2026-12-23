@@ -351,7 +351,8 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
         """List the music folders, their song counts, scan state, and unreadable files.
 
         A folder with no songs carries a `hint` (often a mistyped path).
-        `limit`, `offset`, and `total` page the `unreadable` list.
+        `limit` and `offset` page the `unreadable` list, whose full length is
+        `unreadable_total`.
         """
         return controller.library_folders(refresh, limit=limit, offset=offset)
 

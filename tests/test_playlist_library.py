@@ -292,7 +292,8 @@ def test_library_tools(client_call, music):
     (music / "bad.mp3").write_bytes(b"junk")
     folders = client_call("library_folders")
     assert folders["folders"] == [{"name": "Music", "songs": 5}]
-    assert (folders["total"], folders["limit"], folders["offset"]) == (1, 50, 0)
+    assert (folders["unreadable_total"], folders["limit"], folders["offset"]) == (1, 50, 0)
+    assert "total" not in folders
     assert folders["unreadable"][0]["path"] == "Music/bad.mp3"
 
     albums = client_call("library_albums", {"artist": "band"})

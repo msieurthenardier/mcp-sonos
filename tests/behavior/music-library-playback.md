@@ -3,7 +3,7 @@
 **Slug**: `music-library-playback`
 **Status**: draft
 **Created**: 2026-12-23
-**Last Run**: never
+**Last Run**: 2026-12-23-21-04-50
 
 ## Intent
 Verifies that an album from a music folder, mixed with DJ segments, plays in order
@@ -12,7 +12,7 @@ speaker accepting our FLAC responses, seeking in them, or moving from song to
 speech to song.
 
 ## Preconditions
-- The Compose stack runs version 1.1.0 or later, with `MEDIA_DIR` set in `.env` to a music folder holding at least one tagged album of 4 or more songs. *Active check*: step 2.
+- The Compose stack runs version 1.1.0 or later (*active check*: read the package version in the container), with `MEDIA_DIR` set in `.env` to a music folder holding at least one tagged album of 4 or more songs. *Active check*: step 2.
 - The MCP client can connect with the token and trusted certificate. The token never appears in evidence.
 - Kitchen is on, ungrouped, and idle. *Active check*: step 1.
 - The operator is present to listen.

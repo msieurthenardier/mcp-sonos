@@ -307,7 +307,7 @@ def test_unreadable_files_are_reported_and_retried(made, music):
     (music / "broken.mp3").write_bytes(b"junk")
     library = made(music)
     result = library.folders()
-    assert result["total"] == 1 and result["unreadable"][0]["path"] == "Music/broken.mp3"
+    assert result["unreadable_total"] == 1 and result["unreadable"][0]["path"] == "Music/broken.mp3"
     assert library.folders(limit=1, offset=1)["unreadable"] == []
     assert library.songs()["total"] == 2  # still listed and playable
 

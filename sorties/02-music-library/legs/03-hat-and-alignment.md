@@ -1,6 +1,6 @@
 # Leg: hat-and-alignment
 
-**Status**: ready
+**Status**: in-flight
 **Flight**: [Music Library](../flight.md)
 
 ## Objective

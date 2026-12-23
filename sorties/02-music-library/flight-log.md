@@ -139,6 +139,23 @@ Accepted, not fixed: a client that sends its headers slowly holds an audio host 
 Full suite: 373 passed in 11.6 s. Files touched: `mcp_sonos/_tags.py`, `mcp_sonos/library.py`,
 `mcp_sonos/_urls.py`, `.env.example`, `tests/test_tags.py`, `tests/test_library.py`, this log.
 
+### Leg 03: hat-and-alignment (in flight)
+
+- Live service rebuilt at 1.1.0 with a music folder set: healthy, five speakers, token and certificate unchanged. The operator waived the rollback image and playlist preservation ("fix forward").
+- The operator's playlist was rebuilt with the same 17 items. Its 12 songs now come from the library, not a separate web server.
+- Behavior test: 8 of 9 passed, 1 open until the operator confirms the speech specifically ([run](../../tests/behavior/music-library-playback/runs/2026-12-23-21-04-50.md)).
+- Formats, 3 s tones on Kitchen (ZP120, firmware 86.12): MP3, FLAC 44.1/16 and 48/24, WAV 44.1/16, AAC, ALAC, and Ogg Vorbis played. FLAC and WAV at 96/24 and Ogg Opus were refused. Results come from the speaker's own status. The operator did not hear those tones (about -24 dB at volume 15). Louder MP3 and Vorbis tones at volume 26 were then played, and the operator heard it.
+- Once during the format check Kitchen refused connections for some seconds. Its restart counter did not change on a repeat, and the same file then played, so it was a network blip, cause unknown.
+- Fix from the run: `library_folders` paging key renamed to `unreadable_total`.
+
+### Fixes from the live run (leg 03)
+
+1. `library_folders` returns `unreadable_total` instead of `total`, which testers read as a
+   folder or song count. This differs from DD-5's wording. Files: `mcp_sonos/library.py`,
+   `mcp_sonos/server.py`, `README.md`, `tests/test_library.py`, `tests/test_playlist_library.py`.
+2. `README.md` (limitations and agent prompt) states the measured Connect:Amp formats instead
+   of "may refuse".
+
 ---
 
 ## Decisions
@@ -152,6 +169,8 @@ Full suite: 373 passed in 11.6 s. Files touched: `mcp_sonos/_tags.py`, `mcp_sono
 - 2026-12-23: Leg 02 tiered **low**: additive tools and item sources on the existing `synthesize_voice` pattern, over a design the Architect reviewed. Leg 01's result was checked on a real folder: 12 songs, one album, right order.
 - 2026-12-23: Review: confirmed, no blocking issues; five of six findings fixed and re-checked. Accepted: a client on the LAN that opens many deliberately slow connections can tie up audio host threads. It exposes no files, and the single-threaded host it replaces could be blocked by one. Revisit with Mission 05 Flight 2.
 - 2026-12-23: Out of scope, for a squawk: a tracked file from sortie 01 contains a machine username in a temporary path.
+- 2026-12-23: The operator's client hit "playlist already exists", because names now outlive a session. A replace option for `playlist_create` was offered and declined for now. Worth revisiting in Mission 05 Flight 3, when playlists are saved.
+- 2026-12-23: Accepted: the shared `offset` description says "See `total`", which on `library_folders` is now `unreadable_total`.
 
 ---
 
