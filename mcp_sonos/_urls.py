@@ -42,7 +42,7 @@ def any_mcp_hosted(urls: list[str], host_ip: str, port: int) -> bool:
 
     A one-liner composition over ``is_mcp_hosted`` used by ``playlist_play``
     to decide whether to fall back to the worker engine (mixed playlists
-    containing TTS/staged files cannot use the native Sonos queue because the
+    containing speech or registered songs cannot use the native Sonos queue because the
     audio host would be unreachable after an MCP process restart).
     """
     return any(is_mcp_hosted(u, host_ip, port) for u in urls)

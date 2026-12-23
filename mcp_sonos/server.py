@@ -20,7 +20,7 @@ from . import __version__
 from ._startup import BearerTokenVerifier, StartupError, bind_address, load_token
 from ._urls import validate_http_url
 from .controller import SonosController
-from .playlists import MAX_VOICE_TEXT_CHARS
+from .playlists import MAX_SONGS_PER_ADD, MAX_VOICE_TEXT_CHARS
 
 
 mcp = FastMCP(
@@ -32,7 +32,10 @@ mcp = FastMCP(
         "(play/pause/etc.) act on the group coordinator under the hood — "
         "the response tells you which speakers were affected. Use 'all' "
         "as the target of `say` for a synchronized announcement across "
-        "every speaker."
+        "every speaker. The server also has a music library: browse it "
+        "with `library_folders`, `library_albums`, and `library_songs`, "
+        "then add songs (`file`) or whole albums (`album`) to a playlist, "
+        "with spoken segments (`text`) in between."
     ),
 )
 
@@ -81,6 +84,24 @@ DetachFlag = Annotated[
         )
     ),
 ]
+
+
+PageLimit = Annotated[int, Field(ge=1, le=200, description="Most results to return. Default 50.")]
+
+
+PageOffset = Annotated[int, Field(ge=0, description="Results to skip, for the next page. See `total`.")]
+
+
+LibraryQuery = Annotated[
+    str | None,
+    Field(description="Words that must all appear in the song's or album's tags. Ignores case and accents."),
+]
+
+
+LibraryArtist = Annotated[str | None, Field(description="Only this artist (part of the name is enough).")]
+
+
+LibraryGenre = Annotated[str | None, Field(description="Only this genre (part of the name is enough).")]
 
 
 PlaylistName = Annotated[
@@ -190,11 +211,15 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
     @mcp.tool
     def play_file(
         speakers: SpeakerTargets,
-        path: Annotated[str, Field(description="Absolute path to an audio file on the MCP host. It will be staged and served over HTTP.")],
-        title: Annotated[str | None, Field(description="Optional title shown on the Sonos display.")] = None,
+        path: Annotated[str, Field(description=(
+            "An mp3/wav/flac/m4a/ogg file in a music folder: a library path "
+            "('<folder name>/<path inside it>') or an absolute path on the MCP "
+            "host inside a music folder."
+        ))],
+        title: Annotated[str | None, Field(description="Optional title shown on the Sonos display; defaults to the file's title tag.")] = None,
         detach: DetachFlag = True,
     ) -> dict:
-        """Play a local audio file on a target set, staging it onto the MCP host's audio server.
+        """Play a local audio file on a target set, served in place by the MCP host's audio server.
 
         See `speakers` / `detach` for the target-set contract shared by
         every audio-sending tool.
@@ -315,6 +340,52 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
         """
         return controller.say(speakers, text, volume=volume, lang=lang, detach=detach)
 
+    # ---- music library ------------------------------------------------------
+
+    @mcp.tool
+    def library_folders(
+        refresh: Annotated[bool, Field(description="Rescan the folders now, e.g. just after adding files.")] = False,
+        limit: PageLimit = 50,
+        offset: PageOffset = 0,
+    ) -> dict:
+        """List the music folders, their song counts, scan state, and unreadable files.
+
+        A folder with no songs carries a `hint` (often a mistyped path).
+        `limit` and `offset` page the `unreadable` list, whose full length is
+        `unreadable_total`.
+        """
+        return controller.library_folders(refresh, limit=limit, offset=offset)
+
+    @mcp.tool
+    def library_albums(
+        query: LibraryQuery = None,
+        artist: LibraryArtist = None,
+        genre: LibraryGenre = None,
+        limit: PageLimit = 50,
+        offset: PageOffset = 0,
+    ) -> dict:
+        """Browse or search albums: album_id, album, artist, year, song count, duration.
+
+        Add a whole album to a playlist with its `album_id`. `scanning: true`
+        means the folders are being rescanned, so results may be behind.
+        """
+        return controller.library_albums(query, artist, genre, limit=limit, offset=offset)
+
+    @mcp.tool
+    def library_songs(
+        query: LibraryQuery = None,
+        album_id: Annotated[str | None, Field(description="Only this album's songs, in playing order.")] = None,
+        artist: LibraryArtist = None,
+        genre: LibraryGenre = None,
+        limit: PageLimit = 50,
+        offset: PageOffset = 0,
+    ) -> dict:
+        """Browse or search songs: path, title, artist, album, disc, track, duration.
+
+        A song's `path` is what `play_file` and playlist `file` items take.
+        """
+        return controller.library_songs(query, album_id, artist, genre, limit=limit, offset=offset)
+
     # ---- playlists ----------------------------------------------------------
     #
     # Playlists are in-memory only — they live for the life of the MCP server
@@ -322,7 +393,7 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
     # bulk `playlist_add_many`), then `playlist_play` to start continuous
     # playback in the background. The agent is free to add more items while a
     # playlist is playing: on the worker engine (any playlist containing a
-    # voice item or MCP-hosted URL) appended items are played if the playlist
+    # voice or library item or MCP-hosted URL) appended items are played if the playlist
     # is still playing; once it has finished, call `playlist_play` again. A
     # track-only playlist already playing on the native Sonos queue does NOT
     # pick up appends.
@@ -348,22 +419,26 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
         name: PlaylistName,
         url: Annotated[
             Annotated[str, AfterValidator(validate_http_url)] | None,
-            Field(description="HTTP(S) URL of an audio track. Prefer plain HTTP MP3 — see README for stream-format gotchas. Give exactly one of `url` or `text`."),
+            Field(description="HTTP(S) URL of an audio track. Prefer plain HTTP MP3 — see README for stream-format gotchas. Give exactly one of `url`, `text`, `file`, or `album`."),
         ] = None,
         text: Annotated[
             str | None,
             Field(description=(
                 "Spoken DJ segment: plain text, synthesized to speech now and "
                 f"played in this position (max {MAX_VOICE_TEXT_CHARS} chars; keep "
-                "it short). Give exactly one of `url` or `text`. A playlist "
-                "with any voice item plays on the worker engine (stops if the "
-                "MCP process exits)."
+                "it short). Give exactly one of `url`, `text`, `file`, or "
+                "`album`. A playlist with any voice or library item plays on "
+                "the worker engine (stops if the MCP process exits)."
             )),
         ] = None,
-        title: Annotated[str | None, Field(description="Optional display title for the Sonos UI and `now_playing`. Voice items default to 'DJ: <first 40 chars>'.")] = None,
+        title: Annotated[str | None, Field(description="Optional display title for the Sonos UI and `now_playing`. Voice items default to 'DJ: <first 40 chars>', songs to their title tag. Not allowed with `album`.")] = None,
+        file: Annotated[str | None, Field(description="A song from the music library: the `path` from `library_songs`.")] = None,
+        album: Annotated[str | None, Field(description="A whole album: the `album_id` from `library_albums`. Its songs are added in disc and track order.")] = None,
     ) -> dict:
-        """Append one item to a playlist: a track (`url`) or a spoken voice segment (`text`)."""
-        return controller.playlists.add(name, url, text=text, title=title).to_dict()
+        """Append to a playlist: a track (`url` or `file`), a whole `album`, or a spoken segment (`text`)."""
+        return controller.playlists.add(
+            name, url, text=text, title=title, file=file, album=album
+        ).to_dict()
 
     @mcp.tool
     def playlist_add_many(
@@ -372,18 +447,21 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
             list[dict],
             Field(
                 description=(
-                    "List of items. Each dict has exactly one of 'url' (a track) "
-                    "or 'text' (a spoken voice segment, max "
-                    f"{MAX_VOICE_TEXT_CHARS} chars, synthesized now); 'title' is "
-                    "optional. Order is preserved, so one call can build "
-                    "song, song, voice, song. Voice items make the playlist use "
-                    "the worker engine. Use this instead of repeated "
-                    "playlist_add calls to keep tool round-trips down."
+                    "List of items. Each dict has exactly one of 'url' (a track), "
+                    "'file' (a library song's path), 'album' (an album_id; adds "
+                    "all its songs in order), or 'text' (a spoken voice segment, "
+                    f"max {MAX_VOICE_TEXT_CHARS} chars, synthesized now); 'title' "
+                    "is optional and not allowed with 'album'. Order is "
+                    "preserved, so one call can build voice, album, voice, song. "
+                    f"One call adds at most {MAX_SONGS_PER_ADD} songs, and nothing "
+                    "is added if any item is invalid. Voice and library items "
+                    "make the playlist use the worker engine. Use this instead "
+                    "of repeated playlist_add calls to keep tool round-trips down."
                 )
             ),
         ],
     ) -> dict:
-        """Append many items (tracks and/or voice segments) to a playlist in one call."""
+        """Append many items (tracks, albums, and/or voice segments) to a playlist in one call."""
         # Scheme validation up front so the MCP response carries a clean
         # per-index error before we even reach the controller. Everything
         # else (exactly-one-of, types, caps) is enforced by
@@ -546,6 +624,7 @@ def main() -> None:
     # One controller per process. Audio HTTP server starts on instantiation.
     controller = SonosController()
     register_tools(mcp, controller)
+    controller.library.start()  # first index scan, in the background
     mcp.auth = BearerTokenVerifier(token)
     # Stateless: no tool uses MCP session state, and clients survive restarts.
     mcp.run(transport="http", host=host, port=port, stateless_http=True)

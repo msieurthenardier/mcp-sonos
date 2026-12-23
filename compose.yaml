@@ -18,7 +18,7 @@ services:
       - MCP_PORT=9100
       - MCP_TOKEN_FILE=/run/mcp-sonos/token
       - AUDIO_PORT=8765
-      - AUDIO_MEDIA_ROOT=/media
+      - AUDIO_MEDIA_ROOT=/media:/media2:/media3:/media4:/media5:/media6:/media7:/media8
       - PIPER_DATA_DIR=/data/voices
       # Optional: passed through only when set (keep the name-only form; an
       # empty value is not the same as unset).
@@ -27,14 +27,33 @@ services:
       - PIPER_VOICE
       - PLAY_URL_RESUME_TIMEOUT_SECONDS
       - EXTRACT_FETCH_TIMEOUT_SECONDS
+      # Music folders: the host paths name the folders in listings, and tell an
+      # unused mount from a configured folder with nothing in it.
+      - MEDIA_DIR
+      - MEDIA_DIR_2
+      - MEDIA_DIR_3
+      - MEDIA_DIR_4
+      - MEDIA_DIR_5
+      - MEDIA_DIR_6
+      - MEDIA_DIR_7
+      - MEDIA_DIR_8
     ports:
-      # Audio host: speakers fetch speech and staged files from here.
+      # Audio host: speakers fetch speech and music from here.
       - "8765:8765"
     volumes:
       # Folders, not single files: Docker Desktop loses single-file mounts
       # when the file is replaced.
       - ./secrets:/run/mcp-sonos:ro
+      # Music folders, read-only: MEDIA_DIR, then MEDIA_DIR_2 to MEDIA_DIR_8
+      # (set them in .env). An unset number mounts an empty volume.
       - ${MEDIA_DIR:-./media}:/media:ro
+      - ${MEDIA_DIR_2:-media_unused}:/media2:ro
+      - ${MEDIA_DIR_3:-media_unused}:/media3:ro
+      - ${MEDIA_DIR_4:-media_unused}:/media4:ro
+      - ${MEDIA_DIR_5:-media_unused}:/media5:ro
+      - ${MEDIA_DIR_6:-media_unused}:/media6:ro
+      - ${MEDIA_DIR_7:-media_unused}:/media7:ro
+      - ${MEDIA_DIR_8:-media_unused}:/media8:ro
       - voices:/data/voices
     healthcheck:
       test:
@@ -67,5 +86,6 @@ services:
 
 volumes:
   voices:
+  media_unused:
   caddy_data:
   caddy_config:

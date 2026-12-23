@@ -1,11 +1,11 @@
-"""Verify that mcp.version and mcp_sonos.__version__ agree and equal 1.0.0."""
+"""Verify that mcp.version and mcp_sonos.__version__ agree and equal 1.1.0."""
 
 import mcp_sonos
 from mcp_sonos.server import mcp
 
 
 def test_package_version() -> None:
-    assert mcp_sonos.__version__ == "1.0.0"
+    assert mcp_sonos.__version__ == "1.1.0"
 
 
 def test_mcp_version_matches_package() -> None:

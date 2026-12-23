@@ -18,3 +18,7 @@ still wins.
 import os
 
 os.environ.setdefault("HOST_IP", "127.0.0.1")
+
+# Never index the developer's own music folders from a test.
+for _name in [n for n in os.environ if n == "AUDIO_MEDIA_ROOT" or n.startswith("MEDIA_DIR")]:
+    del os.environ[_name]
