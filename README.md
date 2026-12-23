@@ -162,6 +162,10 @@ verification). Copy `certs/root.crt` from WSL to a Windows folder first. For
 programs that use the Windows certificate store, run the `certutil` command from
 step 3 there. For Claude Code and other Node programs, set `NODE_EXTRA_CA_CERTS`
 in the Windows environment to the copied file.
+Windows programs that insist on checking certificate revocation reject this
+certificate even when the root is trusted, because the private authority
+publishes no revocation information. Relax only the revocation check (curl:
+`--ssl-revoke-best-effort`), never certificate verification as a whole.
 
 ### Connecting from another device
 
