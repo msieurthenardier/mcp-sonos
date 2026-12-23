@@ -1,11 +1,11 @@
-"""Verify that mcp.version and mcp_sonos.__version__ agree and equal 0.7.0."""
+"""Verify that mcp.version and mcp_sonos.__version__ agree and equal 1.0.0."""
 
 import mcp_sonos
 from mcp_sonos.server import mcp
 
 
 def test_package_version() -> None:
-    assert mcp_sonos.__version__ == "0.7.0"
+    assert mcp_sonos.__version__ == "1.0.0"
 
 
 def test_mcp_version_matches_package() -> None:
@@ -13,7 +13,7 @@ def test_mcp_version_matches_package() -> None:
 
 
 def test_mcp_version_is_not_fastmcp_version() -> None:
-    # FastMCP's own framework version (4.x); project version is 0.7.x.
+    # FastMCP's own framework version (4.x); project version is 1.x.
     import fastmcp
 
     assert mcp.version != fastmcp.__version__

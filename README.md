@@ -211,7 +211,7 @@ cross the network in clear text.
 
 ### Migrating from the `uvx` stdio setup
 
-Versions before 0.7.0 were started by the MCP client over stdio. That is gone:
+Versions before 1.0.0 were started by the MCP client over stdio. That is gone:
 an unpinned `uvx` entry now fails at startup asking for `MCP_TOKEN_FILE`.
 
 1. Start the stack (steps 1-3 above). Move settings from the old entry's `env`
@@ -222,7 +222,7 @@ an unpinned `uvx` entry now fails at startup asking for `MCP_TOKEN_FILE`.
    voice model downloads again, onto a Docker volume.
 3. Playlists are not carried over (they were never saved).
 
-To stay on stdio instead, pin the last stdio commit:
+To stay on stdio instead, pin the last stdio version, v0.6.1:
 
 ```json
 {
@@ -230,7 +230,7 @@ To stay on stdio instead, pin the last stdio commit:
     "sonos": {
       "command": "uvx",
       "args": [
-        "--from", "git+https://github.com/msieurthenardier/mcp-sonos@89b35b1",
+        "--from", "git+https://github.com/msieurthenardier/mcp-sonos@v0.6.1",
         "mcp-sonos"
       ],
       "env": {}

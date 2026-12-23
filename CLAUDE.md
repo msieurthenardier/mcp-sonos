@@ -533,8 +533,9 @@ Single source of truth: `mcp_sonos/__init__.py` → `__version__`.
 - `tests/test_version.py` guards the wiring (`mcp.version == __version__`, not the FastMCP framework version)
   — forgetting to wire a bump fails the suite.
 
-**When to bump**: pre-1.0 semver-style — minor for meaningful new behavior/capabilities,
-patch for fixes. Example: native-queue playback capability took it `0.1.0 → 0.2.0`.
+**When to bump**: semver — major for breaking changes to how the server is run,
+configured or called (tools included), minor for new capability, patch for fixes.
+Example: replacing stdio with the container service took it to `1.0.0`.
 
 ## Important context
 
