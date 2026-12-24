@@ -3,7 +3,7 @@
 **Slug**: `shared-control`
 **Status**: active
 **Created**: 2026-12-23
-**Last Run**: 2026-12-23
+**Last Run**: 2026-12-23-23-46-42
 
 ## Intent
 Verifies that two clients can use the service at once on real speakers: announcements
