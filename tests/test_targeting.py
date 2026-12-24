@@ -129,6 +129,17 @@ def test_target_follower_of_bystander_coordinator_is_pulled_standalone_then_join
     assert "B" in plan.bystanders
 
 
+@pytest.mark.parametrize("targets", [["L", "P"], ["L", "K"]])
+def test_targets_sharing_a_followers_group_are_moved_to_it(targets):
+    """c0 follows K, so it leaves alone: the other target, a follower or K
+    itself, has to be moved to it (squawk 0016)."""
+    topology = [g("K", ("K", "L", "P"))]
+    plan = plan_target_group(topology, targets, detach=True)
+    assert plan.coordinator_uid == "L"
+    assert plan.unjoin == ("L", targets[1])
+    assert plan.join == (targets[1],)
+
+
 def test_non_c0_target_coordinating_two_bystanders_is_delegated_and_stays_grouped():
     topology = [
         g("K", ("K",), state="STOPPED"),

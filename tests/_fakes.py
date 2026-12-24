@@ -17,7 +17,9 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Callable, Optional
+
+from mcp_sonos._coordination import serialized
 
 
 @dataclass
@@ -48,7 +50,18 @@ class FakeZoneGroupState:
 
     clear_cache_count: int = 0
     household: "FakeHousehold | None" = field(default=None, repr=False, compare=False)
+    # Test hook, called inside every poll (under the topology lock).
+    on_poll: "Callable | None" = field(default=None, repr=False, compare=False)
 
+    @serialized
+    def poll(self, speaker) -> None:
+        """What `SoCoFake`'s topology reads call, wrapped like SoCo's own."""
+        if self.on_poll is not None:
+            self.on_poll(speaker)
+        if self.household is not None and self.household.lag_enabled:
+            self.household._poll_through(speaker.uid)
+
+    @serialized
     def clear_cache(self) -> None:
         self.clear_cache_count += 1
         if self.household is not None:
@@ -78,6 +91,8 @@ class SoCoFake:
     _mute: bool = False
     _queue: list = field(default_factory=list)
     _play_mode: str = "NORMAL"
+    # The transport's URI (`CurrentURI`). None: its own queue if it has one.
+    _current_uri: "str | None" = None
     # Real SoCo's add_multiple_to_queue / play_from_queue / clear_queue are
     # decorated with @only_on_master.  Backing flag for the `is_coordinator`
     # property below (mirrors real SoCo's `_is_coordinator`). Defaults True
@@ -114,12 +129,39 @@ class SoCoFake:
     # semantics. When None (the default), the simplistic self-contained
     # behavior below is unchanged — no existing test is affected.
     household: "FakeHousehold | None" = field(default=None, repr=False, compare=False)
+    # Control-lock check: set `lock_held` (a callable) and every command sent
+    # without it is recorded in `unlocked_commands`. Recorded rather than only
+    # raised, because callers swallow speaker errors.
+    lock_held: "Callable[[], bool] | None" = field(default=None, repr=False, compare=False)
+    unlocked_commands: list = field(default_factory=list)
+    # Test hook: `on_command(speaker, name)`, called before each command acts.
+    on_command: "Callable | None" = field(default=None, repr=False, compare=False)
+
+    def _command(self, name: str) -> None:
+        if self.on_command is not None:
+            self.on_command(self, name)
+        if self.lock_held is not None and not self.lock_held():
+            self.unlocked_commands.append(name)
 
     def __post_init__(self) -> None:
         self.group = FakeGroup(coordinator=self, members=[self])
 
     def is_visible(self) -> bool:
         return True
+
+    @property
+    def avTransport(self) -> "SoCoFake":
+        return self
+
+    def GetMediaInfo(self, args) -> dict:
+        """Hardware facts: a follower is on `x-rincon:<coordinator>`, a
+        speaker on its own queue on `x-rincon-queue:<own UID>#0`."""
+        if self.household is not None and not self.household.is_coordinator(self.uid):
+            return {"CurrentURI": f"x-rincon:{self.household.coordinator_of[self.uid]}"}
+        if self._current_uri is None:
+            own = f"x-rincon-queue:{self.uid}#0" if self._queue else ""
+            return {"CurrentURI": own}
+        return {"CurrentURI": self._current_uri}
 
     def get_current_transport_info(self) -> dict:
         return dict(self._transport)
@@ -148,6 +190,7 @@ class SoCoFake:
             )
 
     def play_uri(self, uri: str, title: Optional[str] = None, force_radio: bool = False) -> None:
+        self._command("play_uri")
         self._check_coordinator_only("play_uri")
         if self.play_uri_raise is not None:
             exc = self.play_uri_raise
@@ -159,12 +202,21 @@ class SoCoFake:
         # get_current_track_info() which returns a copy of _track).
         self.play_uri_log.append((uri, title or ""))
         self._track = {**self._track, "uri": uri, "title": title or ""}
+        self._current_uri = uri
+        self._transport = {"current_transport_state": "PLAYING"}
+
+    def play(self) -> None:
+        self._command("play")
+        self._check_coordinator_only("play")
         self._transport = {"current_transport_state": "PLAYING"}
 
     def pause(self) -> None:
+        self._command("pause")
+        self._check_coordinator_only("pause")
         self._transport = {"current_transport_state": "PAUSED_PLAYBACK"}
 
     def stop(self) -> None:
+        self._command("stop")
         self._check_coordinator_only("stop")
         self.stop_call_count += 1
         self._transport = {"current_transport_state": "STOPPED"}
@@ -172,9 +224,11 @@ class SoCoFake:
             self.household.do_stop(self.uid)
 
     def next(self) -> None:
+        self._command("next")
         self.next_call_count += 1
 
     def previous(self) -> None:
+        self._command("previous")
         self.previous_call_count += 1
 
     @property
@@ -192,6 +246,7 @@ class SoCoFake:
         which is where the opt-in lag-mode caching model lives. Unattached,
         or attached with lag mode off: just the plain flag, same as every
         fake before this leg."""
+        self.zone_group_state.poll(self)
         if self.household is not None and self.household.lag_enabled:
             return self.household.cached_is_coordinator(self.uid)
         return self._is_coordinator_flag
@@ -209,6 +264,7 @@ class SoCoFake:
         `FakeHousehold.cached_coordinator_of`'s docstring). Unattached, or
         attached with lag mode off: the plain ground-truth attribute, same
         as every fake before this leg."""
+        self.zone_group_state.poll(self)
         if self.household is not None and self.household.lag_enabled:
             coord_uid = self.household.cached_coordinator_of(self.uid)
             member_uids = self.household.cached_members_of(coord_uid)
@@ -232,11 +288,13 @@ class SoCoFake:
         self._mute = bool(v)
 
     def partymode(self) -> None:
+        self._command("partymode")
         # No-op for tests that exercise the _say_all path; group modelling
         # is not needed for queue-resume assertions.
         pass
 
     def unjoin(self) -> None:
+        self._command("unjoin")
         if self.household is not None:
             self.household.do_unjoin(self.uid)
             return
@@ -244,6 +302,7 @@ class SoCoFake:
         self.group = FakeGroup(coordinator=self, members=[self])
 
     def join(self, other: "SoCoFake") -> None:
+        self._command("join")
         if self.household is not None:
             self.household.do_join(self.uid, other.uid)
             return
@@ -257,6 +316,7 @@ class SoCoFake:
         return 1
 
     def clear_queue(self) -> None:
+        self._command("clear_queue")
         self._check_coordinator_only("clear_queue")
         if self.clear_queue_raise is not None:
             exc = self.clear_queue_raise
@@ -270,6 +330,7 @@ class SoCoFake:
         NOT coordinator-only in real SoCo (verified in `soco/core.py` — no
         `@only_on_master`), so no `_check_coordinator_only` call here.
         """
+        self._command("add_multiple_to_queue")
         self._queue.extend(items)
         return None
 
@@ -279,6 +340,7 @@ class SoCoFake:
         If `play_from_queue_raise` is set, raises that exception on the first
         call and clears the flag so subsequent calls succeed.
         """
+        self._command("play_from_queue")
         self._check_coordinator_only("play_from_queue")
         self.call_log.append("play_from_queue")
         self.play_from_queue_last_index = index
@@ -287,6 +349,7 @@ class SoCoFake:
             self.play_from_queue_raise = None
             raise exc
         self._transport = {"current_transport_state": "PLAYING"}
+        self._current_uri = None  # back on its own queue
         if 0 <= index < len(self._queue):
             item = self._queue[index]
             # DidlMusicTrack exposes .title; fall back gracefully in tests.
@@ -300,6 +363,7 @@ class SoCoFake:
         is set, raises that exception instead (simulates a host that rejects
         HTTP range requests).
         """
+        self._command("seek")
         self.seek_last = timestamp
         if self.seek_raise is not None:
             exc = self.seek_raise
@@ -316,6 +380,7 @@ class SoCoFake:
 
     @play_mode.setter
     def play_mode(self, value: str) -> None:
+        self._command("play_mode")
         self._play_mode = value
         self.call_log.append("play_mode")
 
@@ -488,11 +553,22 @@ class FakeHousehold:
             self.coordinator_of[uid] = uid
             if remaining:
                 delegate = sorted(remaining)[0]
+                self._carry_on(uid, delegate)
                 for m in remaining:
                     self.coordinator_of[m] = delegate
         else:
             self.coordinator_of[uid] = uid
         self._sync_groups()
+
+    def _carry_on(self, leaver: str, delegate: str) -> None:
+        """Hardware fact: when a playing coordinator leaves, it stops and the
+        others play the same URI under the new coordinator."""
+        old, new = self.speakers[leaver], self.speakers[delegate]
+        if old._transport.get("current_transport_state") != "PLAYING":
+            return
+        new._transport, new._track = dict(old._transport), dict(old._track)
+        new._current_uri = old._current_uri
+        old._transport = {"current_transport_state": "STOPPED"}
 
     def do_stop(self, coordinator_uid: str) -> None:
         # Whichever group the stopped speaker currently coordinates (or, if

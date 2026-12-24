@@ -16,8 +16,10 @@ driven by an agentic system, not a human CLI.
 ## Commands
 
 ```bash
-# One-time setup
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
+# One-time setup (and after a lock file changes): the image's locked versions
+python3 -m venv .venv
+uv pip sync --python .venv/bin/python requirements-dev.lock
+uv pip install --python .venv/bin/python --no-deps -e .
 
 # Run the MCP server from source (plain HTTP on 127.0.0.1:9100/mcp; a token
 # file is required; .env is not read)
@@ -26,6 +28,14 @@ MCP_TOKEN_FILE=secrets/token .venv/bin/python -m mcp_sonos.server
 # Run the service (needs HOST_IP in .env and secrets/token; see README)
 docker compose up -d --build
 docker compose config                     # sanity check on compose changes
+
+# Test stack beside the live one (.env.test from .env.test.example). The live
+# stack may be in use: always give -p and --env-file
+docker compose -p mcp-sonos-test --env-file .env.test up -d --build
+
+# Regenerate the lock files after a dependency change (README "Updating the lock files")
+uv pip compile pyproject.toml requirements-build.in --universal --python-version 3.12 --generate-hashes -o requirements.lock
+uv pip compile pyproject.toml requirements-build.in --extra dev --universal --python-version 3.12 --generate-hashes -c requirements.lock -o requirements-dev.lock
 
 # Hardware-free unit suite (tests/) — run this first, on every change
 .venv/bin/python -m pytest -q
@@ -77,19 +87,54 @@ per process. Owns:
 - The `MusicLibrary` (music folder settings and index, `library.py`)
 - The `PlaylistManager`
 
-The controller doesn't own every process-wide cache, though — it's the
-first state-ownership pattern in this codebase, not the only one.
+The controller doesn't own every process-wide cache, though.
 **`mcp_sonos/speakers.py`** has its own: module-level `_learned_seed_ips`,
 the IPs from the last successful `discover_speakers()` call, replaced
 wholesale on each success and left untouched when a call raises
 `NoSpeakersFound` (test-only reset via `_reset_learned_seeds()`). Its
-safety rests on one invariant: only one discovery runs at a time.
-**Nothing enforces that today**: the HTTP server runs synchronous tools on
-worker threads, so calls can run concurrently. The invariant is unprotected
-until Flight 2 of the always-on-service mission, which must add a lock or
-move the state into the controller.
+safety rests on one discovery running at a time, which the discovery lock
+below guarantees.
 
-Three helpers in `controller.py` are non-obvious but load-bearing:
+### Locks
+
+Synchronous tools run on worker threads, so calls overlap. Shared pieces
+live in **`mcp_sonos/_coordination.py`** (a cycle-free leaf).
+
+- **Control lock** (`ControlLock`, one per `SonosController`, re-entrant,
+  injected into `PlaylistManager`). Every regroup, every transport command
+  (`play`, `play_uri`, `play_from_queue`, `stop`, `pause`, `next`,
+  `previous`, `seek`, `play_mode`, queue edits), and every topology read
+  used to decide one happens under it, the playlist worker and
+  `_start_clip`, `_finish_clip` and the clip watcher included. Volume, mute, reboot and read-only queries
+  do not take it. **Never under it**: discovery (so no `_resolve`,
+  `_speakers_fresh` or `resolve_coordinator`), speech synthesis,
+  `_wait_until_stopped`, `play_url`'s and `play_stream`'s confirm and settle
+  waits, or a
+  thread join. Resolve names and take the speaker list first
+  (`_resolve_targets`), then lock. The grouping confirmation and view-resync
+  polls (0.1 s steps, capped) are under it.
+- **Topology lock** (`topology_lock`, one per process, leaf). SoCo's
+  `ZoneGroupState.poll` and `clear_cache` are wrapped in it at class level,
+  so every poll is serialized, discovery and `@only_on_master` checks
+  included. SoCo 0.33.2 locks its own set updates; the wrap closes the gap
+  between clearing the cache, polling, and reading. Hold it around that
+  sequence and copy plain values out. Never hold it across a command, a
+  transport read, or a sleep.
+- **Discovery lock** (`SonosController._discovery_lock`): one discovery at a
+  time. While one runs because the 30 s list merely expired, others get the
+  previous list; after an invalidation they wait. Invalidation raises a
+  generation number, so a discovery that started earlier cannot mark its
+  list fresh.
+- **Order**: control, then one leaf (topology, `PlaylistManager._lock` or
+  the activity registry's lock),
+  never two leaves at once. `uid` and `player_name` reads can poll, so
+  capture them before taking `PlaylistManager._lock`.
+
+SoCo's request timeout is lowered from 20 s to 10 s: an unplugged speaker
+adds one timeout per call to it, and callers wait for each other.
+
+Three helpers in `_coordination.py` (imported into `controller.py` under these
+names) are non-obvious but load-bearing:
 - `_coordinator_of(speaker)` — returns the speaker itself if SoCo
   reports `coordinator=None` (transient post-group-dissolve state).
 - `_group_members_of(speaker)` — same guard for group enumeration, by name.
@@ -99,10 +144,96 @@ Every method that touches `speaker.group.coordinator` or
 `speaker.group.members` must go through one of these, otherwise rapid
 grouping changes will produce `AttributeError: NoneType ...` crashes.
 
+### Activities: the newest request wins
+
+**`mcp_sonos/_activity.py`** (a pure leaf: no SoCo, no sleeping; own leaf
+lock) records per speaker UID what the service is playing. One
+`ActivityRegistry` per `SonosController`, shared with `PlaylistManager`.
+
+- **Arrival numbers.** Every controlling call takes one on entry (before
+  resolving, fetching a page or synthesizing). `stop`, `pause` and starters
+  *claim* their speakers with it, per kind.
+- **Starters** (`play_url`, `play_stream`, `playlist_play`) hold a
+  `_Request`: it registers the activity **before the first command** and
+  `check()`s under the control lock before each command, raising `_Replaced`
+  once a newer claim touches its speakers or its activity ended. Music calls
+  then return `replaced: true`, or `after_announcement: true` if speech took
+  the speakers while they were starting. A new command in a starter needs a
+  `check()` before it.
+- **Activities** have two layers, `MUSIC` and `ANNOUNCEMENT` (which sits on
+  top), and states `playing`, `held`, `paused`, `ended`; every change raises
+  `version`. Holds are by token (an announcement, a grouping call): held
+  until all are released. New music ends an announcement whatever their
+  arrival order. An ended activity says why (`end_reason`) and sets `done`.
+- **Background actions** (worker song start and skip, queue return, giving
+  music back after speech) check under the control lock that their
+  activity is current. A worker reads the speaker outside the lock, so it
+  discards a read whose activity changed meanwhile.
+- **Our own side effects**: for a music call `_execute_plan` ends activities
+  on what it stops or bystands (an announcement holds or ends them itself); `_regrouping` (around `group`, `ungroup`, `partymode`,
+  `dissolve_all_groups`) ends announcements it touches and any activity whose
+  speaker no longer coordinates, and updates the others' members.
+- **Clips** (`play_url`): `_start_clip` registers, notes the queue to hand
+  back (in the activity's data, so a second clip inherits it) and plays under
+  one hold of the lock; `_finish_clip` hands it back. `play_url` confirms the
+  speaker plays (`_confirm_clip`, DD-5), then leaves one `clip-watcher` thread
+  per clip, which ends with the clip, its activity or the timeout and does
+  nothing while held or paused.
+- **Queue return**: only for a coordinator on its own queue (`CurrentURI`
+  `x-rincon-queue:<own UID>#0`; followers report `PLAYING` whatever the group
+  does). A `pause` cancels it.
+
+### Announcements
+
+`say` synthesizes, resolves names, joins `AnnouncementLine` (`_line.py`, a
+pure leaf: overlapping tickets run in arrival order, `None` is `["all"]`, 8 at
+most) and waits up to `SAY_WAIT_SECONDS` for its own thread (`_announce`).
+A ticket covers every speaker a plan would touch, bystanders included, and is
+widened at turn start. Never wait for the line under the control lock.
+
+- **Turn start** (one hold of the lock): plan, take a new arrival number,
+  `_hold_music` (note position, then hold, for coordinators that will speak;
+  end bystanders' music; track a native queue started elsewhere), start the
+  `ANNOUNCEMENT` activity, group and play.
+- **The wait** is the clip's length plus `SPEECH_GRACE_SECONDS`, off the lock;
+  the activity's `done` wakes it.
+- **`_give_back`**: returns music if the announcement ended by itself or by a
+  grouping call, the speaker still coordinates and is on the speech or the
+  music. Streams restart outside the lock. Holds are released last, so a
+  worker never sees a half-restored speaker.
+- **In line**: when another announcement waiting in line covers a held
+  activity's speaker, `_hand_on` leaves it, still held, with its noted
+  position and pre-speech volume on that ticket (`heir`); the last one gives
+  it back. A queue started elsewhere is registered with arrival number 0, so
+  a pending `stop` still beats it.
+- `say(["all"])` and `partymode` wait until every speaker is alone in its own
+  view, join them one by one and confirm (`_form_party`).
+- A grouping call that ends an announcement also stops the speech. A failed
+  `["all"]` broadcast ungroups what it grouped before giving music back.
+- Paused music is marked `displaced`: `resume` loads it again, and the worker
+  ignores what the speaker reports until then.
+
+**Grouping calls** (`_regrouping`) hold the music they touch, then keep it,
+move it, or end it. Hardware fact: a playing coordinator that leaves its
+group stops, and the others play the same URI under a new coordinator, so
+the activity moves there (same track URI), the worker session is re-keyed
+(`rehome`), and a pending queue return is dropped. `dissolve_all_groups`,
+`partymode` and `["all"]` detach followers first (`_followers_first`).
+`Activity.formed` marks a group that exists: only then does `stop`/`pause`
+drop a speaker that left in the Sonos app.
+
+**A paused stream** cannot be un-paused (hardware): `resume` loads it again.
+
+**Stop and pause are verified** (`PlaylistManager.halt`, the one path for
+`stop`, `pause` and `playlist_stop`): cancel older activities without the
+control lock, take it, cancel again, return `replaced: true` if newer audio
+owns the group, send, and read the coordinator for about 3 s; resync and
+retry once, then raise `PlaybackError`. `PlaylistManager.resume`/`skip` are
+likewise shared, and raise `AnnouncementPlaying` during speech.
+
 **`mcp_sonos/targeting.py`** (Flight 2) is the pure, I/O-free planner
 behind every audio tool's target-set grouping (`play_url`, `play_file`,
-`play_stream`, `say`). It's a cycle-free leaf module, like `_retry.py`
-and `_urls.py` — never imports `soco`, never sleeps, never mutates
+`play_stream`, `say`). It's a cycle-free leaf module, like `_urls.py` — never imports `soco`, never sleeps, never mutates
 anything. `plan_target_group(topology, targets, *, detach)` takes a
 `GroupInfo` topology snapshot (coordinator UID + member UIDs + the
 coordinator's transport state, one entry per group) and an ordered list
@@ -117,18 +248,21 @@ that still coordinates other members at that point in the sequence — see
 the invariant below.
 
 `SonosController` owns the I/O half, split in two:
-- `_plan_targets(names, *, detach)` — read-only. Resolves names via
-  `_resolve` (dedupes by UID, keeping the first occurrence), clears
+- `_resolve_targets(names)` — resolves names via `_resolve` (dedupes by
+  UID, keeping the first occurrence) and takes the speaker list, before the
+  control lock.
+- `_plan_targets(targets, *, detach)` — read-only, under the lock. Clears
   SoCo's `ZoneGroupState` cache once per household (see the invariant
   below), snapshots the live topology, and calls `plan_target_group`.
-- `_execute_plan(ctx)` — issues the plan's stops, then unjoins, then
+  Planning and executing share one hold of the lock.
+- `_execute_plan(ctx, request)` — issues the plan's stops, then unjoins, then
   joins, confirms the resulting topology by polling (never a fixed
   sleep — see the Flight 1 debrief's recommendation), and raises
   `GroupingError` (no rollback) on a mid-step exception, a confirmation
   timeout, or a bystander whose coordinator is still `PLAYING` after
   separation.
 
-For `play_url` and `say`, grouping happens **inside** `_with_queue_resume`'s
+For `play_url`, grouping happens **inside** `_start_clip`'s
 clip phase (the callable passed as `run_clip`), so the pre-existing
 native-queue snapshot reads the chosen coordinator's `PLAYING` state
 *before* stop-first runs. Splitting `_plan_targets` (before the snapshot)
@@ -167,35 +301,37 @@ decision if you're touching this.
   on `SoCoSlaveException`) — see the "Coordinator-view hardening" section
   below.
 
-### Coordinator-view hardening (Flight 2, leg 4)
+### Coordinator-view hardening
 
-- `_sync_view(speaker, *, expect_coordinator=False)` clears SoCo's ZGS
-  cache, then reads `speaker.is_coordinator` to force a poll made TO
-  `speaker` itself (`zone_group_state.poll(speaker)` — see
-  `soco/core.py:is_coordinator` / `soco/zonegroupstate.py:poll`). With
-  `expect_coordinator=True`, it re-polls (via `self._sleep`) every 0.1s up
-  to 3s until `speaker.is_coordinator` is True, raising `GroupingError`
-  naming the view lag if it never is.
-- `_on_coordinator(c0, action)` runs a coordinator-only `action(c0)`; on
-  `SoCoSlaveException` it resyncs (`_sync_view(c0, expect_coordinator=True)`)
-  and retries once, wrapping a second failure as `GroupingError` rather than
-  letting the raw SoCo exception escape. Used by `play_stream`'s `stop`/
-  `play_uri` and `play_url`'s `play_uri`.
+Both helpers run under the control lock and retry a coordinator-only command
+once on `SoCoSlaveException`, raising `GroupingError` if it fails again.
+Neither discovers. Pick by what the command is aimed at:
+
+- `SonosController._on_coordinator(c0, action)` — a **fixed** coordinator
+  (the one the planner chose): `play_url`, `play_stream`, `say`, the queue
+  resume. It waits, via `_sync_view(c0, expect_coordinator=True)`, for that
+  device to report itself coordinator.
+- `_coordination.command_following(speaker, action)` — the named speaker's
+  **current** coordinator: `pause`, `resume`, `stop`, `next_track`,
+  `previous_track`, the playlist controls and every playlist worker command
+  (the transport tools through `halt`/`resume`/`skip` above).
+  It re-reads the coordinator from the speaker's own fresh view, so it also
+  follows a speaker that really moved, and returns the coordinator used.
+- `_sync_view(speaker, *, expect_coordinator=False, read=None)` clears SoCo's
+  ZGS cache, then reads `speaker.is_coordinator` to force a poll made TO
+  `speaker` itself. `read(speaker)` is taken under the same hold of the
+  topology lock. With `expect_coordinator=True` it re-polls every 0.1 s up to
+  3 s, sleeping without the lock.
 - `_execute_plan` syncs each planned `stop()`'s coordinator immediately
-  before calling it (resync-and-retry once on `SoCoSlaveException`), and
-  ends — unconditionally, even on the fast path — with
-  `_sync_view(c0, expect_coordinator=True)` before reading `group_members`
-  from `c0`. `_grouping_error` deliberately does NOT do this trailing sync:
-  a `GroupingError` always aborts the caller before any further
-  coordinator-only call, so there's nothing left for a stale view to break.
-- `playlists.py`'s `_play_via_queue` (`clear_queue`) and `_worker`
-  (`play_uri`) both get one stale-coordinator retry via the existing
-  `with_stale_coord_retry` helper, for the same reason.
-- **Accepted asymmetry, noted as a follow-up candidate**: `say()`'s own
-  `with_stale_coord_retry` retry is unbounded-wait (invalidate + re-resolve
-  + retry once, no poll loop) rather than `_sync_view`'s bounded
-  poll-with-timeout. It passed leg 3's hardware run as-is and was left
-  unchanged — `_on_coordinator` was not retrofitted onto `say()`.
+  before calling it, and ends — unconditionally, even on the fast path — by
+  syncing `c0` and reading `group_members` from it. `_grouping_error`
+  deliberately does not: a `GroupingError` aborts the caller.
+
+A refusal other than a stale view is reported: `resume`, `next_track`,
+`previous_track` and the playlist skips raise it, `ungroup` and
+`dissolve_all_groups` raise a `GroupingError` naming the speakers that
+failed. `pause` and `stop` verify their effect (see "Stop and pause are
+verified"). A refused `join` is retried once after a fresh view (`_join`).
 
 **`mcp_sonos/_startup.py`** — cycle-free leaf module: reads the token from
 `MCP_TOKEN_FILE` (refusing unset, unreadable, anything but printable non-space ASCII, or under 32
@@ -204,7 +340,10 @@ characters, without ever echoing content), `BearerTokenVerifier`
 
 **Deployment** (`Dockerfile`, `compose.yaml`, `caddy/Caddyfile`): bridge
 networking; only 8443 (Caddy, TLS 1.3, proxies `/mcp` only) and 8765 (audio
-host) are published. `.dockerignore` is an allow-list: a new file the image
+host) are published (`SERVICE_HTTPS_PORT` / `SERVICE_AUDIO_PORT` move them for
+a test stack; the container's `AUDIO_PORT` follows the latter). The image
+installs from the hashed `requirements.lock` with `--require-hashes`, then the
+package with `--no-deps --no-build-isolation`. `.dockerignore` is an allow-list: a new file the image
 needs must be added there. Optional variables are passed through in
 Compose's name-only form (`- VAR`); `${VAR:-}` would set empty strings, which
 crash `int()`/`float()` parsing at import. Mount folders, not single files.
@@ -310,7 +449,7 @@ once to: extend `order` with unscheduled items when it reaches the end (or
 deregister the session, guarded by `cur is session`, if there are none),
 skip items no longer in `playlist.items`, and set `session.current_item`.
 **That block must not call anything that takes `self._lock`**
-(`_get_playlist`, `_session_for`, `has_active_session`...) — the lock is
+(`_get_playlist`, `_session_for`...) — the lock is
 non-reentrant. `remove`/`clear` need no session bookkeeping. An append
 lands either before the final check (played once) or after the session is
 gone (needs `playlist_play` again). `status()` reports `current_item` from
@@ -321,7 +460,7 @@ item at index 0.
 
 ### PlaylistManager dependency injection
 
-`PlaylistManager.__init__` takes seven parameters:
+`PlaylistManager.__init__` takes these parameters:
 
 - `resolve_coordinator(name) -> (SoCo, SoCo)` — injected so tests
   don't pull in the full `SonosController`.
@@ -329,14 +468,17 @@ item at index 0.
   `play()` to classify URLs. Empty string → worker fallback.
 - `audio_port: int` — the MCP audio server's TCP port. Zero → worker
   fallback.
-- `invalidate_speakers_cache: Callable[[], None]` — resets the
-  speakers cache TTL so the next `_resolve_coordinator` forces a fresh
-  discovery. Called before a stale-coordinator retry. Defaults to
-  no-op so tests don't break.
+- `control_lock: Optional[ControlLock]` — the controller's control lock.
+  A bare construction gets its own. `resolve_coordinator` may discover, so
+  it is only ever called outside it.
 - `synthesize_voice: Optional[Callable[[str], str]]` — text -> hosted
   URL for voice items. `SonosController` wires it to
   `_synthesize_voice_url`. `None` → adding a voice item raises
   `PlaylistError`.
+- `activities: Optional[ActivityRegistry]` — the controller's registry. A
+  bare construction gets its own.
+- `sleep: Callable[[float], None]` — the wait between verification reads;
+  tests replace it.
 - `library: Optional[MusicLibrary]` and
   `register_file: Optional[Callable[[Path], str]]` — resolve `file`/`album`
   items and give songs hosted URLs (`AudioHost.register`). Without both,
@@ -369,8 +511,9 @@ firmware to discard the title field; any other value preserves it.
   injected. Do not assert on `title` in tests or agent logic — prefer
   `artist` and `album`, which are more reliably populated.
 - **`say(["all"])` leaves all speakers ungrouped after the clip.**
-  `_say_all` dissolves all groups, forms party mode, plays the clip,
-  then dissolves again. No group reconstruction occurs. This is
+  `_speak_everywhere` dissolves all groups, forms party mode and plays the
+  clip; `_give_back` dissolves again. No group reconstruction occurs; each
+  speaker that was leading music continues it alone. This is
   state-destructive: any custom groupings before the call are gone.
   The agent must re-group speakers explicitly if needed. `detach` is
   ignored for `["all"]` — the broadcast is already whole-house, and
@@ -396,17 +539,22 @@ firmware to discard the title field; any other value preserves it.
   `ValueError` every other target-set tool raises for zero targets. The
   playlist is still built before that error surfaces (creation happens
   unconditionally; only the optional play step can fail this way).
-- **`next`/`previous` no-session are best-effort (no stale-coord
-  retry).** When `next_track` / `previous_track` are called with no
-  active worker session, they call `coord.next()` / `coord.previous()`
-  directly and swallow any `SoCoSlaveException`. Unlike `say`, there
-  is no invalidate-and-retry on slave exception — an advance during
-  group churn may be silently lost.
-- **`play_url` blocks until clip-end** (or
-  `PLAY_URL_RESUME_TIMEOUT_SECONDS` elapses — default 3600 s). The
-  method calls `_with_queue_resume`, which polls `_wait_until_stopped`
-  before returning. `play_file` inherits this behavior because it
-  delegates to `play_url`.
+- **A skip with a worker session is only signaled**; the response says
+  `signaled`, not that the track changed. With no session, `next`/`previous`
+  command the coordinator and raise if it refuses.
+- **A song stopped from outside** (Sonos app, a button) ends the playlist;
+  one that finishes, or a file the speaker refuses, moves on. Stopped means:
+  seen playing, duration known, healthy transport status, and more than 5 s
+  left (`STOPPED_EARLY_SECONDS`). **A song stopped in its last 5 s moves
+  on**, and a damaged file that ends early ends the playlist.
+- **A paused playlist never advances.** `resume` sends a bare play, or
+  replays the song if the speaker no longer holds it.
+- **`say` gives music back; other audio replaces it.** A clip cut off
+  returns `replaced: true` (`play_url`) or `interrupted: true` (`say`).
+  `say`'s `volume` is undone only where music comes back (DD-7).
+- **`play_url` and `play_file` return once the speaker plays.** A second one
+  cuts the first off (sequences belong in a playlist); `now_playing` tells
+  when a clip has ended.
 
 ### Session keying (worker engine)
 
@@ -439,13 +587,18 @@ group misses the session. In practice the worker's own URI-mismatch
 takeover detection usually ends such a session within one poll anyway —
 same best-effort class as the grouping-changes caveat below.
 
-Worker signals: `stop_event`, `skip_event`, `back_event` are
-`threading.Event`s. Worker polls them at 4 Hz inside its inner wait
+A replaced worker is not joined (a join under the control lock would
+deadlock). Instead, before each command it checks, under the control lock,
+that its session is still the registered one, not stopped, and its activity
+neither ended, held nor paused.
+
+Worker signals: `stop_event`, `skip_event`, `back_event`, `resume_event` are
+`threading.Event`s; the session's activity is checked alongside them. Worker polls them at 4 Hz inside its inner wait
 loop. External takeover (a different URI playing) is detected by
 comparing `current_track_info().uri` to the item URL — when they
 diverge during a `PLAYING` state, the worker exits cleanly. This is
-how `say`, `play_url`, manual Sonos-app interaction, etc. reliably
-end a worker-engine playlist without explicit coordination.
+the worker notices someone outside the service taking over; our own calls end
+its activity instead.
 
 **`mcp_sonos/tts.py`** — Piper voice loaded lazily, cached
 process-wide. Voice ONNX files (~60 MB) auto-download to
@@ -517,6 +670,12 @@ re-synthesize.
   through `targeting.py`'s planner plus `_plan_targets`/`_execute_plan` —
   never call `.join()`/`.unjoin()` ad hoc against a speaker that might
   currently coordinate others (see the grouping invariants above).
+- **Any new command to a speaker takes the control lock**, and uses
+  `_on_coordinator` or `command_following` if it is coordinator-only (see
+  "Locks"). Add it to `test_every_command_is_sent_under_the_control_lock` in
+  `tests/test_concurrency.py`.
+- **Anything that starts or halts audio** takes an arrival number and goes
+  through the activity registry (see "Activities").
 - **Any new forced-refresh path must route through `SonosController._invalidate_speakers()`,
   not just reset `_speakers_ts`.** SoCo caches each household's
   `ZoneGroupState` for 5s process-wide (`POLLING_CACHE_TIMEOUT`,
@@ -524,8 +683,7 @@ re-synthesize.
   `_speakers_ts` can still return stale topology if the re-discovery lands
   within that 5s window. `_invalidate_speakers()` clears both layers;
   every existing forced path (`refresh()`, the `_resolve()` name-miss
-  retry, `reboot()`, the `PlaylistManager` invalidation callback, `say`'s
-  inline stale-coordinator retry) already goes through it. Plain 30s TTL
+  retry, `reboot()`) already goes through it. Plain 30s TTL
   expiry deliberately does NOT call it — that path is already past the 5s
   window, so clearing would be wasted work.
 - New env vars → document in README's Configuration table AND
@@ -543,14 +701,10 @@ re-synthesize.
   callers see a `ValueError`/`PlaylistError`. Future candidates for this
   pattern: speaker-name normalization, `AUDIO_PORT` range, playlist-name
   validation.
-- **Cross-cutting retry behavior** → same single-shared-module pattern, for
-  logic rather than validation. Example: `mcp_sonos/_retry.py::with_stale_coord_retry`
-  is a cycle-free leaf module (`controller.py` imports `playlists.py`, so the
-  retry helper couldn't live in either without creating a circular import) used
-  by `controller.py` (`say`) and `playlists.py` (`_play_via_queue`).
-  DI callbacks (`invalidate`, `resolve`) let each caller supply its own
-  cache-invalidation and re-resolution logic while sharing one retry-and-recover
-  implementation.
+- **Cross-cutting behavior** → same single-shared-module pattern, for logic
+  rather than validation. Example: `mcp_sonos/_coordination.py` (`controller.py`
+  imports `playlists.py`, so the locks and `command_following` couldn't live
+  in either without a circular import).
 - **Env vars that can be invalid (paths, ports, etc.)** → parse eagerly at
   `SonosController.__init__`, validate lazily at first use. Example:
   `AUDIO_MEDIA_ROOT` is parsed once into `library.roots`; a missing folder

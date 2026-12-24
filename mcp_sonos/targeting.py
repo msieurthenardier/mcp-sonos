@@ -242,7 +242,8 @@ def _plan_detach(
     for t in targets:
         if t == c0:
             continue
-        if t in c0_original_members:
+        # Already with c0 only if c0 keeps its group; a follower leaves alone.
+        if c0_is_coordinator and t in c0_original_members:
             continue
         unjoin.append(t)
         join.append(t)

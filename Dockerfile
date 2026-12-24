@@ -6,9 +6,14 @@ ARG UID=1000
 RUN useradd --create-home --non-unique --uid "${UID}" app
 
 WORKDIR /app
+# Dependencies first, from the hashed lock, so a source change reuses this layer.
+COPY requirements.lock ./
+RUN pip install --no-cache-dir --disable-pip-version-check --require-hashes -r requirements.lock
+
 COPY pyproject.toml README.md ./
 COPY mcp_sonos ./mcp_sonos
-RUN pip install --no-cache-dir --disable-pip-version-check .
+# Nothing is resolved or downloaded here: the build backend is in the lock too.
+RUN pip install --no-cache-dir --disable-pip-version-check --no-deps --no-build-isolation .
 
 # A new named volume copies this directory's ownership.
 RUN mkdir -p /data/voices && chown -R app /data

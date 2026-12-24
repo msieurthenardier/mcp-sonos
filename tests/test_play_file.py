@@ -13,7 +13,7 @@ from tests import _media as m
 
 @pytest.fixture
 def make(monkeypatch, tmp_path):
-    """A controller over real folders and a real audio host; `play_url` is recorded."""
+    """A controller over real folders and a real audio host; what it would play is recorded."""
     monkeypatch.delenv("AUDIO_PORT", raising=False)
     built: list[SonosController] = []
 
@@ -26,11 +26,11 @@ def make(monkeypatch, tmp_path):
         built.append(controller)
         controller.played = []
 
-        def play_url(speakers, url, title=None, *, detach=True):
+        def play_url(seq, speakers, url, title, *, detach, duration):
             controller.played.append((url, title))
             return {"url": url}
 
-        controller.play_url = play_url
+        controller._play_url = play_url
         return controller
 
     yield _make

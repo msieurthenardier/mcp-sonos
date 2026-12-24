@@ -62,9 +62,8 @@ def _make_playlist(controller: SonosController, name: str, url: str = "http://cd
 
 def _make_mcp_hosted_playlist(controller: SonosController, name: str) -> None:
     """An MCP-hosted URL routes `playlist_play` to the worker engine, so
-    `has_active_session` becomes observable (external URLs route to the
-    native-queue engine, which tracks no session — see
-    `PlaylistManager.has_active_session`'s docstring)."""
+    a session is observable (external URLs route to the native-queue engine,
+    which keeps none)."""
     url = f"http://{controller._host_ip}:{controller.audio.port}/tts/fake.wav"
     controller.playlists.create(name)
     controller.playlists.add(name, url, title="Track A")
@@ -97,7 +96,7 @@ def test_playlist_play_forms_group_then_plays_on_c0(monkeypatch, stub_controller
     assert result["coordinator"] == "Kitchen"
     assert result["speaker"] == "Kitchen"
     # The session was actually started on the resolved coordinator.
-    assert stub_controller.playlists.has_active_session(k.uid)
+    assert stub_controller.activities.on(k.uid).kind == "worker"
     stub_controller.playlists.stop("Kitchen")
 
 

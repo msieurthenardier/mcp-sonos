@@ -14,10 +14,12 @@ services:
       # Required: the address speakers and clients use to reach this machine.
       - HOST_IP=${HOST_IP:?set HOST_IP to the LAN IP of this machine (in .env)}
       # Fixed: these must match the ports and mounts in this file.
+      # AUDIO_PORT is the one speakers are given, so it follows the published
+      # port (SERVICE_AUDIO_PORT, for a second stack; see README).
       - MCP_HOST=0.0.0.0
       - MCP_PORT=9100
       - MCP_TOKEN_FILE=/run/mcp-sonos/token
-      - AUDIO_PORT=8765
+      - AUDIO_PORT=${SERVICE_AUDIO_PORT:-8765}
       - AUDIO_MEDIA_ROOT=/media:/media2:/media3:/media4:/media5:/media6:/media7:/media8
       - PIPER_DATA_DIR=/data/voices
       # Optional: passed through only when set (keep the name-only form; an
@@ -39,7 +41,7 @@ services:
       - MEDIA_DIR_8
     ports:
       # Audio host: speakers fetch speech and music from here.
-      - "8765:8765"
+      - "${SERVICE_AUDIO_PORT:-8765}:${SERVICE_AUDIO_PORT:-8765}"
     volumes:
       # Folders, not single files: Docker Desktop loses single-file mounts
       # when the file is replaced.
@@ -76,7 +78,7 @@ services:
     environment:
       - HOST_IP=${HOST_IP:?set HOST_IP to the LAN IP of this machine (in .env)}
     ports:
-      - "8443:8443"
+      - "${SERVICE_HTTPS_PORT:-8443}:8443"
     volumes:
       - ./caddy:/etc/caddy:ro
       # Holds the certificate authority. Deleting it creates a new one, and

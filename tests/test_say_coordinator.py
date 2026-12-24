@@ -9,20 +9,9 @@ Investigation finding (Leg 04 Phase B): the SoCo Python object's
 `group.coordinator` view and `coord.uid` agree — there is no
 controller-visible divergence before the call. The divergence lives
 between SoCo's in-process cache and the Sonos firmware. The fix shape
-is therefore a `SoCoSlaveException`-catching retry that invalidates the
-speakers cache, re-resolves the coordinator, and retries once.
-
-These tests exercise both halves of that fix:
-
-* `test_say_recovers_after_rediscover_returns_fresh_coordinator` —
-  models the realistic recovery path: first `play_uri` fails (stale
-  SoCo); cache invalidation + re-resolve returns a fresh SoCo whose
-  `play_uri` succeeds. `say()` returns normally — this is what the
-  smoke-test will see once the fix lands against hardware.
-* `test_say_propagates_when_rediscover_also_returns_stale_coordinator` —
-  models the worst case: rediscovery can't find a non-stale view
-  either. The retry runs and propagates `SoCoSlaveException`; we don't
-  loop forever.
+is therefore a `SoCoSlaveException`-catching retry: resync the
+coordinator's own topology view and try once more. It never rediscovers,
+because it runs under the control lock.
 
 `SoCoSlaveException` is imported here (not in `tests/_fakes.py`), per
 the fake's docstring contract that it stays SoCo-free.
@@ -84,54 +73,43 @@ def stub_controller(monkeypatch, tmp_path):
     return ctl
 
 
-def test_say_recovers_after_rediscover_returns_fresh_coordinator(
-    monkeypatch, stub_controller
-):
-    """Happy-path recovery: first `play_uri` raises `SoCoSlaveException`
-    (stale SoCo), then `_play_uri_with_stale_coord_retry` invalidates
-    the cache, re-resolves, and the fresh SoCo's `play_uri` succeeds.
-    `say()` returns normally — the smoke-test outcome we want."""
-    stale = _SlaveOnPlayUriFake(player_name="Kitchen", uid="RINCON_STALE001")
-    fresh = SoCoFake(player_name="Kitchen", uid="RINCON_FRESH001")
-
-    # First discovery call returns the stale fake; the retry's
-    # re-discovery returns the fresh one.
+def test_say_recovers_after_view_resync(monkeypatch, stub_controller):
+    """Happy-path recovery: the first `play_uri` raises `SoCoSlaveException`
+    (stale SoCo view), `say()` resyncs the coordinator's own view and retries.
+    It does not rediscover: discovery never runs under the control lock."""
+    speaker = SoCoFake(player_name="Kitchen", uid="RINCON_STALE001")
+    speaker.play_uri_raise = SoCoSlaveException("not the coordinator")
     calls = {"n": 0}
 
     def _fake_discover(*a, **kw):
         calls["n"] += 1
-        return [stale] if calls["n"] == 1 else [fresh]
+        return [speaker]
 
     monkeypatch.setattr(controller_mod.sp, "discover_speakers", _fake_discover)
 
     result = stub_controller.say(["Kitchen"], "hello world")
 
-    # Two discovery passes: initial resolve + retry-triggered re-resolve.
-    assert calls["n"] == 2, "fix must force a re-discovery on SoCoSlaveException"
+    assert calls["n"] == 1
     assert result["coordinator"] == "Kitchen"
-    # The fresh fake actually received the play_uri call.
-    assert fresh._track["uri"].startswith("http://test.invalid/")
+    assert speaker._track["uri"].startswith("http://test.invalid/")
 
 
-def test_say_propagates_when_rediscover_also_returns_stale_coordinator(
+def test_say_reports_grouping_error_when_the_retry_also_fails(
     monkeypatch, stub_controller
 ):
-    """Worst-case bound: if rediscovery returns another speaker whose
-    `play_uri` also raises, `say()` propagates `SoCoSlaveException`
-    rather than looping. Pins the single-retry contract."""
-    stale_a = _SlaveOnPlayUriFake(player_name="Kitchen", uid="RINCON_STALEA")
-    stale_b = _SlaveOnPlayUriFake(player_name="Kitchen", uid="RINCON_STALEB")
+    """Worst-case bound: a `play_uri` that keeps raising surfaces as
+    `GroupingError` after exactly one retry."""
+    attempts = []
 
-    calls = {"n": 0}
+    class _AlwaysSlave(_SlaveOnPlayUriFake):
+        def play_uri(self, uri, title=None, force_radio=False):
+            attempts.append(uri)
+            super().play_uri(uri, title)
 
-    def _fake_discover(*a, **kw):
-        calls["n"] += 1
-        return [stale_a] if calls["n"] == 1 else [stale_b]
+    speaker = _AlwaysSlave(player_name="Kitchen", uid="RINCON_STALEA")
+    monkeypatch.setattr(controller_mod.sp, "discover_speakers", lambda *a, **k: [speaker])
 
-    monkeypatch.setattr(controller_mod.sp, "discover_speakers", _fake_discover)
-
-    with pytest.raises(SoCoSlaveException):
+    with pytest.raises(controller_mod.GroupingError):
         stub_controller.say(["Kitchen"], "hello world")
 
-    # Exactly two passes — no infinite retry loop.
-    assert calls["n"] == 2
+    assert len(attempts) == 2

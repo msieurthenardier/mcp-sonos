@@ -8,7 +8,7 @@ CLAUDE.md — a false `SoCoSlaveException` right after group formation.
 Before this leg, `_play_via_queue`'s `clear_queue()` had no retry at all
 (an uncaught exception), and `_worker`'s `play_uri` had no retry either — a
 false failure there silently skipped an otherwise-playable track. Both now
-go through the existing `with_stale_coord_retry` helper (already used by
+go through a stale-view retry (now `command_following`, already used by
 `_play_via_queue`'s `play_from_queue` and by `say()`).
 """
 
@@ -27,16 +27,14 @@ from tests._fakes import SoCoFake
 
 
 def test_play_via_queue_clear_queue_retries_after_stale_coordinator():
-    """`clear_queue()` raises once (stale view), the retry invalidates +
-    re-resolves, and the second attempt succeeds — the queue load then
+    """`clear_queue()` raises once (stale view), the retry clears SoCo's
+    topology cache and re-reads the coordinator, and succeeds — the queue load then
     proceeds normally. Without the leg 4 fix this raises `SoCoSlaveException`
     straight out of `play()`."""
     coord = SoCoFake(player_name="Kitchen", uid="RINCON_QCLEAR")
     coord.clear_queue_raise = SoCoSlaveException(
         "clear_queue can only be called/used on the coordinator in a group"
     )
-    invalidated = {"n": 0}
-
     def resolve_coordinator(name: str):
         assert name == "Kitchen"
         return coord, coord
@@ -45,7 +43,6 @@ def test_play_via_queue_clear_queue_retries_after_stale_coordinator():
         resolve_coordinator=resolve_coordinator,
         host_ip=_HOST_IP,
         audio_port=_AUDIO_PORT,
-        invalidate_speakers_cache=lambda: invalidated.__setitem__("n", invalidated["n"] + 1),
     )
     manager.create("pl")
     manager.add_many(
@@ -55,7 +52,7 @@ def test_play_via_queue_clear_queue_retries_after_stale_coordinator():
     result = manager.play("Kitchen", "pl")
 
     assert result["engine"] == "native_queue"
-    assert invalidated["n"] == 1, "clear_queue's SoCoSlaveException must trigger exactly one invalidate"
+    assert coord.zone_group_state.clear_cache_count == 1
     # add_multiple_to_queue only runs AFTER clear_queue succeeds — proves
     # execution actually continued past the retried clear_queue() call.
     assert coord.queue_size == 1
@@ -63,8 +60,8 @@ def test_play_via_queue_clear_queue_retries_after_stale_coordinator():
 
 def test_worker_play_uri_retries_after_stale_coordinator(monkeypatch):
     """`play_uri()` raises once on the first track (stale view right after
-    group formation), the retry invalidates + re-resolves, and the second
-    attempt succeeds — the track actually plays instead of being skipped.
+    group formation), the retry clears SoCo's topology cache and re-reads the
+    coordinator, and succeeds — the track actually plays instead of being skipped.
     Without the leg 4 fix, this hits the worker's "log and skip" fallback:
     the track never plays and `current_index` advances past it immediately."""
     monkeypatch.setattr(playlists_mod, "POLL_INTERVAL", 0.01)
@@ -73,16 +70,11 @@ def test_worker_play_uri_retries_after_stale_coordinator(monkeypatch):
     speaker.play_uri_raise = SoCoSlaveException(
         "play_uri can only be called/used on the coordinator in a group"
     )
-    invalidated = {"n": 0}
-
     def resolve_coordinator(name: str):
         assert name == "Kitchen"
         return speaker, speaker
 
-    manager = PlaylistManager(
-        resolve_coordinator=resolve_coordinator,
-        invalidate_speakers_cache=lambda: invalidated.__setitem__("n", invalidated["n"] + 1),
-    )
+    manager = PlaylistManager(resolve_coordinator=resolve_coordinator)
     manager.create("pl")
     manager.add_many("pl", [{"url": "http://test/a.mp3", "title": "A"}])
 
@@ -97,7 +89,7 @@ def test_worker_play_uri_retries_after_stale_coordinator(monkeypatch):
             "the track never actually played — the worker took the "
             "log-and-skip fallback instead of retrying"
         )
-        assert invalidated["n"] == 1
+        assert speaker.zone_group_state.clear_cache_count == 1
 
         sess = manager._sessions.get(speaker.uid)
         assert sess is not None
