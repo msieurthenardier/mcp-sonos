@@ -24,7 +24,7 @@ docs and smoke scripts in line, and set the version to 0.4.0.
   - interface preservation
   - smoke scripts, the `discovery_smoke.py` apparatus, and the version
 - Planning probes from 2026-09-28, recorded in the flight log:
-  - The bounded scan of `192.168.86.0/24` takes about 0.5 s and is reliable.
+  - The bounded scan of `192.168.1.0/24` takes about 0.5 s and is reliable.
   - A dead seed costs about 4.1 s without a TCP gate.
   - `visible_zones` excludes the Boost; `all_zones` includes it.
   - FastMCP forwards exception text word for word.

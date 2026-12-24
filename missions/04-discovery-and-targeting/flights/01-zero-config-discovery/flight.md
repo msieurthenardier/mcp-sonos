@@ -87,7 +87,7 @@ smoke scripts are brought in line, and the version goes to 0.4.0.
 - Rationale: SoCo's default merges every private network on every adapter
   (the mission flagged this). The host IP is the network the speakers must be
   able to reach anyway, because the audio host is advertised on it. This host
-  is a single real LAN adapter (`eth1 192.168.86.173/24`) plus a harmless
+  is a single real LAN adapter (`eth1 192.168.1.173/24`) plus a harmless
   `10.255.255.254/32`.
 - Trade-off: `multi_household=False` stops at the first household found. With
   two households on one subnet, which one wins is unspecified. To pin one,
@@ -249,7 +249,7 @@ smoke scripts are brought in line, and the version goes to 0.4.0.
 ### Prerequisites
 - [x] venv at `<repo-root>/.venv`; suite green on `main` at `573d6f2`: **78 passed** (1.60 s)
 - [x] Live household reachable from this host: 5 visible speakers at `.49–.53`, Boost at `.48` (probed 2026-09-28)
-- [x] Bounded scan of `192.168.86.0/24` finds all 5 speakers reliably (5/5 runs, 0.51–0.59 s)
+- [x] Bounded scan of `192.168.1.0/24` finds all 5 speakers reliably (5/5 runs, 0.51–0.59 s)
 - [x] SSDP is non-functional on this host (3/3 empty on 2026-09-27), which makes the forced-failure step of the behavior test reachable
 - [x] Tool error text reaches the MCP client word for word (FastMCP `ToolError` probe, 2026-09-28)
 - [x] No new network services. The audio port range 8000–8999 is untouched, so there are no environment conflicts.

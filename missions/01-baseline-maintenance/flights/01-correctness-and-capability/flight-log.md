@@ -183,7 +183,7 @@ Verified each finding against current code at flight planning time (2026-05-18, 
 - Playlist surface:
   - `manager.add('p_test', 'file:///bad')` → `PlaylistError: URL scheme must be http or https; got 'file'`.
   - `manager.add_many('p_mixed', [{'url':'http://ok.example.com/song.mp3'},{'url':'file:///bad'}])` → `PlaylistError: items[1]: URL scheme must be http or https; got 'file'`, and `len(playlist.items) == 0` after the failed call — confirms no partial append.
-- `playlist_smoke.py` against live hardware: full pass — create, add (Piper TTS WAV URLs, `http://192.168.86.38:8000/...`), start, status, skip, stop-mid-track all worked end-to-end on Kitchen. No HttpUrl rejection on legitimate `http://` URLs.
+- `playlist_smoke.py` against live hardware: full pass — create, add (Piper TTS WAV URLs, `http://192.168.1.38:8000/...`), start, status, skip, stop-mid-track all worked end-to-end on Kitchen. No HttpUrl rejection on legitimate `http://` URLs.
 
 #### Notes
 - `smoke_test.py` deliberately skipped per leg guidance — the `say` anomaly surfaced in Leg 05 (`play_uri can only be called/used on the coordinator in a group`) is unrelated to URL-scheme validation and still pending Post-Flight investigation. Playlist smoke covers the `play_uri` regression surface this leg is most likely to affect.

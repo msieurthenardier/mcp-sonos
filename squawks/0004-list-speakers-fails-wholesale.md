@@ -14,7 +14,7 @@ mute and group coordinator, done in `_speaker_dict`.
 Observed on 2026-09-28 during Mission 04 Flight 01, right after a full-speed
 subnet scan:
 
-> `Error calling tool 'list_speakers': HTTPConnectionPool(host='192.168.86.51', port=1400) ... [Errno 101] Network is unreachable`
+> `Error calling tool 'list_speakers': HTTPConnectionPool(host='192.168.1.51', port=1400) ... [Errno 101] Network is unreachable`
 
 To reproduce, stub one speaker's `volume` to raise. `list_speakers` then
 raises instead of returning the other four.

@@ -110,7 +110,7 @@ Six edits, all text or near-text. None touch runtime behavior except Leg 06 (`Ht
 
 ### Verification
 - Diff-only review: changes are text/metadata; no functional impact expected.
-- `git grep "192.168.86"` returns no hits after F10 lands.
+- `git grep "<real subnet>"` returns no hits after F10 lands.
 - `grep -c "@mcp.tool" mcp_sonos/server.py` matches the README claim (currently 32).
 - `grep -n "HttpUrl" mcp_sonos/server.py` returns no hits after Leg 06 (if deleted) OR ≥3 hits all referencing the alias (if fully adopted).
 - `grep -n "_urls.py\|eager parse\|lazy validate" CLAUDE.md` returns hits in the `## When extending` section after Leg 05.

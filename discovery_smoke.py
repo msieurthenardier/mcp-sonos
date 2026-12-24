@@ -16,7 +16,7 @@ exists for).
 Usage:
     .venv/bin/python discovery_smoke.py                # 3x list_speakers + 1x refresh_speakers
     .venv/bin/python discovery_smoke.py --runs 1
-    SONOS_SCAN_NETWORKS=192.168.86.0/24 .venv/bin/python discovery_smoke.py
+    SONOS_SCAN_NETWORKS=192.168.1.0/24 .venv/bin/python discovery_smoke.py
 
 Prints one JSON line per call:
     {"call": "...", "elapsed_s": <float>, "speakers": [{"name": ..., "ip": ...}, ...]}
