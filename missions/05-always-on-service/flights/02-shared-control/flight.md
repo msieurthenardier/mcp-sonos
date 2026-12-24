@@ -1,13 +1,13 @@
 # Flight: Shared Control
 
-**Status**: landed
+**Status**: completed
 **Mission**: [Always-On Sonos Service](../../mission.md)
 
 ## Contributing to Criteria
-- [ ] An MCP client on the LAN connects over HTTPS with a valid token, and can list and control the real speakers (closed by the second-computer check)
-- [ ] With several clients connected, conflicting calls never corrupt grouping or playlist state
-- [ ] A stop, pause, or volume call takes effect while another client's clip or announcement is playing; a stop or pause also cancels any pending queue resume, and a stop that did not stop anything is never reported as success
-- [ ] No tool call depends on an HTTP request staying open for the length of a long clip or stream
+- [ ] An MCP client on the LAN connects over HTTPS with a valid token, and can list and control the real speakers (second-computer check deferred to Flight 3)
+- [x] With several clients connected, conflicting calls never corrupt grouping or playlist state
+- [x] A stop, pause, or volume call takes effect while another client's clip or announcement is playing; a stop or pause also cancels any pending queue resume, and a stop that did not stop anything is never reported as success
+- [x] No tool call depends on an HTTP request staying open for the length of a long clip or stream
 
 Also fixes the first mission Known Issue and squawks [0011](../../../../squawks/0011-unpinned-image-dependencies.md) and [0012](../../../../squawks/0012-announcement-resumes-followers-stale-queue.md). Target release: **1.2.0**.
 
@@ -147,10 +147,10 @@ each interleaving rather than sleeps.
 ## Post-Flight
 
 ### Completion Checklist
-- [ ] All legs completed
-- [ ] Code merged
-- [ ] Tests passing
-- [ ] Documentation updated
+- [x] All legs completed
+- [x] Code merged
+- [x] Tests passing
+- [x] Documentation updated
 
 ### Verification
 - Unit suite, including the forced interleavings.
