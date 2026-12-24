@@ -45,4 +45,4 @@ device.
 
 ## Out of Scope
 - Concurrent clients, stopping during playback, and long calls (Flight 2).
-- Playlists surviving restarts and unattended recovery (Flight 3).
+- Playlists surviving restarts and unattended recovery (`restart-recovery`).

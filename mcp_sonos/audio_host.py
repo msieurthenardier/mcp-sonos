@@ -3,8 +3,9 @@
 Two kinds of URL, one response path (ranges, `HEAD`, content types):
 
 - `/<name>`: a file in the cache folder (synthesized speech).
-- `/m/<random id>.<ext>`: a file registered with `register()`, served from
-  where it is. It must still resolve inside a music folder at each request.
+- `/m/<id>.<ext>`: a file registered with `register()`, served from
+  where it is. The id is an HMAC of the file's path, so the URL is the same
+  after a restart and cannot be guessed without the secret. It must still resolve inside a music folder at each request.
 
 Nothing else is reachable and nothing is listed. The registry lock is shared
 by tool threads and request threads.
@@ -17,6 +18,7 @@ Windows Firewall rule (TCP 8000-8999) actually covers it.
 from __future__ import annotations
 
 import contextlib
+import hmac
 import http.server
 import os
 import re
@@ -28,6 +30,9 @@ import threading
 import urllib.parse
 from pathlib import Path
 from typing import Callable
+
+from ._speech import use
+from ._urls import is_mcp_hosted
 
 
 PORT_RANGE = (8000, 8999)
@@ -120,6 +125,7 @@ class AudioHost:
         *,
         contains: Callable[[Path], bool] | None = None,
         timeout: float = SOCKET_TIMEOUT_SECONDS,
+        secret: bytes | None = None,
     ):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -127,9 +133,9 @@ class AudioHost:
         self.port = _pick_port(port)
         self.timeout = timeout
         self._contains = contains
+        self._secret = secret or secrets.token_bytes(32)
         self._lock = threading.Lock()
         self._files: dict[str, Path] = {}  # "<id>.<ext>" -> file
-        self._names: dict[Path, str] = {}
         self._httpd: http.server.HTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -138,13 +144,32 @@ class AudioHost:
         source = Path(path).resolve()
         if self._contains is None or not self._contains(source):
             raise ValueError(f"path {source} is outside the music folders")
+        digest = hmac.digest(self._secret, os.fsencode(source), "sha256")
+        name = digest[:16].hex() + source.suffix.lower()
         with self._lock:
-            name = self._names.get(source)
-            if name is None:
-                name = secrets.token_hex(16) + source.suffix.lower()
-                self._names[source] = name
-                self._files[name] = source
+            self._files[name] = source
         return f"http://{self.host_ip}:{self.port}/m/{name}"
+
+    def identify(self, url: str) -> tuple[str, Path] | None:
+        """What a URL on this host names: `("song", file)` or `("speech",
+        file)`; None for a URL elsewhere. Raises ValueError if it is ours but
+        names nothing."""
+        if not is_mcp_hosted(url, self.host_ip, self.port):
+            return None
+        path = urllib.parse.urlparse(url).path
+        if path.startswith("/m/"):
+            with self._lock:
+                source = self._files.get(path[3:])
+            if source is not None:
+                return "song", source
+        else:
+            target = self._lookup(path)
+            if target and target.parent == self.root and target.suffix == ".wav" and use(target):
+                return "speech", target
+        raise ValueError(
+            f"{url} is on this service's audio host but names no song or speech file; "
+            "add a song by `file` or `album`, and speech by `text`"
+        )
 
     def _lookup(self, url_path: str) -> Path | None:
         """The file behind a request path, or None for a 404."""
@@ -179,7 +204,10 @@ class AudioHost:
                 self._serve(body=False)
 
             def _serve(self, body: bool) -> None:
-                target = host._lookup(self.path.split("?", 1)[0].split("#", 1)[0])
+                url_path = self.path.split("?", 1)[0].split("#", 1)[0]
+                target = host._lookup(url_path)
+                if target is not None and not url_path.startswith("/m/"):
+                    use(target)  # speech being served is in use
                 fd = None
                 if target is not None:
                     try:

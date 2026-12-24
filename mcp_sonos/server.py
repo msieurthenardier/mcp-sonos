@@ -9,7 +9,7 @@ Or import `mcp` and run programmatically.
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Awaitable, Callable
 
 from fastmcp import FastMCP
 from pydantic import AfterValidator, Field
@@ -17,6 +17,7 @@ from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 
 from . import __version__
+from ._health import start_watchdog
 from ._startup import BearerTokenVerifier, StartupError, bind_address, load_token
 from ._urls import validate_http_url
 from .controller import SonosController
@@ -40,11 +41,16 @@ mcp = FastMCP(
 )
 
 
+# `main()` sets it to `controller.health`; without a controller all is well.
+health_provider: Callable[[], Awaitable[str | None]] | None = None
+
+
 # Registered once, at import, so repeated `register_tools` calls never stack
-# routes. Custom routes are not behind the token: liveness only, no data.
+# routes. Custom routes are not behind the token: health only, no data.
 @mcp.custom_route("/healthz", methods=["GET"])
 async def healthz(request: Request) -> PlainTextResponse:
-    return PlainTextResponse("ok")
+    reason = await health_provider() if health_provider else None
+    return PlainTextResponse(reason or "ok", status_code=503 if reason else 200)
 
 
 SpeakerName = Annotated[
@@ -435,8 +441,10 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
 
     # ---- playlists ----------------------------------------------------------
     #
-    # Playlists are in-memory only — they live for the life of the MCP server
-    # process. Build them up with `playlist_create` / `playlist_add` (or the
+    # Playlists are saved when MCP_STATE_DIR is set (Compose sets it), else
+    # they live as long as the process. A changing call returns once the change
+    # is written, or with `saved: false`. Build them up with `playlist_create` /
+    # `playlist_add` (or the
     # bulk `playlist_add_many`), then `playlist_play` to start continuous
     # playback in the background. The agent is free to add more items while a
     # playlist is playing: on the worker engine (any playlist containing a
@@ -447,19 +455,20 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
 
     @mcp.tool
     def playlist_create(name: PlaylistName) -> dict:
-        """Create a new empty playlist. Errors if the name already exists."""
-        return controller.playlists.create(name).to_dict()
+        """Create a new empty playlist. Errors if the name already exists, or if
+        there are already 200."""
+        return controller.playlists.respond(controller.playlists.create(name))
 
     @mcp.tool
     def playlist_delete(name: PlaylistName) -> dict:
         """Delete a playlist. Stops any in-progress playback of it first."""
         controller.playlists.delete(name)
-        return {"deleted": name}
+        return controller.playlists.respond({"deleted": name})
 
     @mcp.tool
     def playlist_clear(name: PlaylistName) -> dict:
         """Empty a playlist but keep its name registered."""
-        return controller.playlists.clear(name).to_dict()
+        return controller.playlists.respond(controller.playlists.clear(name))
 
     @mcp.tool
     def playlist_add(
@@ -482,10 +491,14 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
         file: Annotated[str | None, Field(description="A song from the music library: the `path` from `library_songs`.")] = None,
         album: Annotated[str | None, Field(description="A whole album: the `album_id` from `library_albums`. Its songs are added in disc and track order.")] = None,
     ) -> dict:
-        """Append to a playlist: a track (`url` or `file`), a whole `album`, or a spoken segment (`text`)."""
-        return controller.playlists.add(
-            name, url, text=text, title=title, file=file, album=album
-        ).to_dict()
+        """Append to a playlist: a track (`url` or `file`), a whole `album`, or a spoken segment (`text`).
+
+        A playlist holds at most 2,000 items and all of them 20,000; the speech
+        saved playlists use is limited too. Going over changes nothing.
+        """
+        return controller.playlists.respond(
+            controller.playlists.add(name, url, text=text, title=title, file=file, album=album)
+        )
 
     @mcp.tool
     def playlist_add_many(
@@ -508,7 +521,8 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
             ),
         ],
     ) -> dict:
-        """Append many items (tracks, albums, and/or voice segments) to a playlist in one call."""
+        """Append many items (tracks, albums, and/or voice segments) to a playlist
+        in one call. The same limits as `playlist_add` apply."""
         # Scheme validation up front so the MCP response carries a clean
         # per-index error before we even reach the controller. Everything
         # else (exactly-one-of, types, caps) is enforced by
@@ -520,7 +534,7 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
                     validate_http_url(raw["url"].strip())
                 except ValueError as e:
                     raise ValueError(f"items[{i}]: {e}")
-        return controller.playlists.add_many(name, items).to_dict()
+        return controller.playlists.respond(controller.playlists.add_many(name, items))
 
     @mcp.tool
     def playlist_from_page(
@@ -589,12 +603,12 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
         index: Annotated[int, Field(ge=0, description="0-based index of the item to remove.")],
     ) -> dict:
         """Remove the item at `index` from a playlist."""
-        return controller.playlists.remove(name, index).to_dict()
+        return controller.playlists.respond(controller.playlists.remove(name, index))
 
     @mcp.tool
     def playlist_get(name: PlaylistName) -> dict:
         """Return the playlist's name, item count, and full item list."""
-        return controller.playlists.get(name).to_dict()
+        return controller.playlists.describe(controller.playlists.get(name))
 
     @mcp.tool
     def playlist_list() -> list[dict]:
@@ -675,6 +689,7 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
 
 
 def main() -> None:
+    global health_provider
     # Settings are checked before the controller exists, so a bad one stops
     # startup before any port opens.
     try:
@@ -683,9 +698,17 @@ def main() -> None:
     except StartupError as e:
         raise SystemExit(f"mcp-sonos: {e}") from None
     # One controller per process. Audio HTTP server starts on instantiation.
-    controller = SonosController()
+    try:
+        controller = SonosController()
+    except StartupError as e:
+        raise SystemExit(f"mcp-sonos: {e}") from None
     register_tools(mcp, controller)
     controller.library.start()  # first index scan, in the background
+    controller.clean_speech_at_startup()  # before anything synthesizes
+    controller.playlists.restore_speech()
+    controller.resume_playback()
+    health_provider = controller.health
+    start_watchdog(host, port)
     mcp.auth = BearerTokenVerifier(token)
     # Stateless: no tool uses MCP session state, and clients survive restarts.
     mcp.run(transport="http", host=host, port=port, stateless_http=True)

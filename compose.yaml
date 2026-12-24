@@ -22,11 +22,14 @@ services:
       - AUDIO_PORT=${SERVICE_AUDIO_PORT:-8765}
       - AUDIO_MEDIA_ROOT=/media:/media2:/media3:/media4:/media5:/media6:/media7:/media8
       - PIPER_DATA_DIR=/data/voices
+      - MCP_STATE_DIR=/data/state
+      - SPEECH_DIR=/data/speech
       # Optional: passed through only when set (keep the name-only form; an
       # empty value is not the same as unset).
       - SONOS_IPS
       - SONOS_SCAN_NETWORKS
       - PIPER_VOICE
+      - SPEECH_CACHE_MB
       - PLAY_URL_RESUME_TIMEOUT_SECONDS
       - EXTRACT_FETCH_TIMEOUT_SECONDS
       # Music folders: the host paths name the folders in listings, and tell an
@@ -57,12 +60,15 @@ services:
       - ${MEDIA_DIR_7:-media_unused}:/media7:ro
       - ${MEDIA_DIR_8:-media_unused}:/media8:ro
       - voices:/data/voices
+      # Saved playlists and the key behind song URLs; synthesized speech.
+      - state:/data/state
+      - speech:/data/speech
     healthcheck:
       test:
         - CMD
         - python
         - -c
-        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:9100/healthz', timeout=3)
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:9100/healthz', timeout=4)
       interval: 30s
       timeout: 5s
       retries: 3
@@ -88,6 +94,8 @@ services:
 
 volumes:
   voices:
+  state:
+  speech:
   media_unused:
   caddy_data:
   caddy_config:

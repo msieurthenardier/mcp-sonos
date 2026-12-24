@@ -1,6 +1,6 @@
 """Locks and coordinator helpers shared by `controller.py` and `playlists.py`.
 
-A cycle-free leaf module: it imports nothing from this package.
+A cycle-free leaf module: of this package it imports only `_reach`.
 
 Two locks matter here (see CLAUDE.md "Locks"):
 
@@ -15,14 +15,21 @@ Two locks matter here (see CLAUDE.md "Locks"):
 
 from __future__ import annotations
 
+import logging
 import threading
+import time
 from functools import wraps
 from typing import Callable, Optional
 
 from soco import SoCo
 from soco.exceptions import SoCoSlaveException
+from soco.services import Service
 from soco.zonegroupstate import ZoneGroupState
 
+from ._reach import never_connected, unreachable
+
+
+log = logging.getLogger(__name__)
 
 topology_lock = threading.RLock()
 
@@ -52,7 +59,36 @@ def _install_topology_lock() -> None:
     ZoneGroupState._mcp_serialized = True
 
 
+# A connection that was never made is tried once more, after this pause.
+CONNECT_RETRY_PAUSE_SECONDS = 0.3
+
+
+def retrying_connect(send: Callable) -> Callable:
+    @wraps(send)
+    def inner(*args, **kwargs):
+        try:
+            return send(*args, **kwargs)
+        except Exception as e:
+            if not never_connected(e):
+                raise
+            log.warning("could not connect, trying once more: %s", e)
+        time.sleep(CONNECT_RETRY_PAUSE_SECONDS)
+        return send(*args, **kwargs)
+
+    return inner
+
+
+def _install_connect_retry() -> None:
+    """Wrap `Service.send_command`, which sends every UPnP action, once. Safe
+    for commands too: without a connection nothing was sent."""
+    if getattr(Service, "_mcp_retries_connect", False):
+        return
+    Service.send_command = retrying_connect(Service.send_command)
+    Service._mcp_retries_connect = True
+
+
 _install_topology_lock()
+_install_connect_retry()
 
 
 class ControlLock:
@@ -62,17 +98,21 @@ class ControlLock:
         self._lock = threading.RLock()
         self._owner: int | None = None
         self._depth = 0
+        # When the present outermost hold began; the health check reads it.
+        self.held_since: float | None = None
 
     def __enter__(self) -> "ControlLock":
         self._lock.acquire()
         self._owner = threading.get_ident()
         self._depth += 1
+        if self._depth == 1:
+            self.held_since = time.monotonic()
         return self
 
     def __exit__(self, *exc) -> None:
         self._depth -= 1
         if not self._depth:
-            self._owner = None
+            self._owner = self.held_since = None
         self._lock.release()
 
     def held(self) -> bool:
@@ -138,12 +178,28 @@ def group_member_uids_of(speaker: SoCo) -> list[str]:
 
 
 def seek_quietly(speaker, position: Optional[str]) -> None:
-    """Seek, or stay at the start if the host cannot (no range support)."""
+    """Seek, or stay at the start if the host cannot (no range support). A
+    speaker that cannot be reached raises: the position is still wanted."""
     if position and position != "0:00:00":
         try:
             speaker.seek(position)
-        except Exception:
-            pass
+        except Exception as e:
+            if unreachable(e):
+                raise
+
+
+def restore_volumes(owed: dict) -> None:
+    """Put back each `uid -> (speaker, volume, announced)` unless someone has
+    changed it since. One that cannot be reached stays in `owed`."""
+    for uid, (speaker, volume, announced) in list(owed.items()):
+        try:
+            if speaker.volume == announced:
+                speaker.volume = volume
+        except Exception as e:
+            log.warning("could not restore a volume: %s", e)
+            if unreachable(e):
+                continue
+        owed.pop(uid, None)
 
 
 def play_at(speaker, url: str, title: str, position: Optional[str]):

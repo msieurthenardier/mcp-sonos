@@ -194,3 +194,43 @@ def test_members():
     reg.set_members(activity, ["P"])
     assert activity.members == {"K", "P"}  # the owner always belongs
     assert reg.live(MUSIC) == [activity] and reg.live(ANNOUNCEMENT) == []
+
+
+def test_one_recovery_hold_and_it_waits_for_the_others():
+    registry = ActivityRegistry()
+    music = registry.start("stream", "a", ["a"], registry.next_seq())
+    registry.hold(music, "say", speech=True)
+    interruptions = music.interruptions
+
+    assert registry.recover(music)
+    assert not registry.recover(music)
+    assert music.recovering and not music.only_recovering
+    assert music.interruptions == interruptions
+    assert not registry.recovered(music)
+
+    registry.release(music, "say")
+    assert music.state == HELD and music.only_recovering
+    assert registry.recovered(music)
+    assert music.state == PLAYING and not music.recovering
+
+
+def test_resume_of_held_music_withdraws_an_unsent_pause():
+    registry = ActivityRegistry()
+    music = registry.start("stream", "a", ["a"], registry.next_seq())
+    registry.pause(["a"], registry.next_seq())
+    registry.recover(music)
+    music.unsent_pause = True
+
+    registry.resume_held(music)
+
+    assert not music.unsent_pause and not music.paused_underneath
+    assert music.state == HELD
+
+
+def test_an_ended_activity_cannot_be_recovered():
+    registry = ActivityRegistry()
+    music = registry.start("stream", "a", ["a"], registry.next_seq())
+    registry.end(music)
+
+    assert not registry.recover(music)
+    assert not music.recovering

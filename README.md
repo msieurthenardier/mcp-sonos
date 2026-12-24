@@ -266,6 +266,16 @@ That is the input to `playlist_add_many` (after `playlist_create`); then
 `library_songs` returns. `play_file` takes the same paths, or a container
 path: `/media/...` for `MEDIA_DIR`, `/media2/...` for `MEDIA_DIR_2`, and so on.
 
+### What changed in 1.3.0
+
+- Playlists are saved, and one that was playing or paused is resumed after a
+  restart ([What survives a restart](#what-survives-a-restart)).
+- A speaker that drops off the network no longer loses its music: it is held
+  and continues when the speaker is back.
+- Synthesized speech has a size limit (`SPEECH_CACHE_MB`), playlists have
+  limits, and the service restarts itself if it stops responding.
+- Tools that change what plays return once it is saved, or with `saved: false`.
+
 ### What changed in 1.2.0
 
 - The newest request wins: a later `stop`, `pause` or music request is no
@@ -290,8 +300,7 @@ path: `/media/...` for `MEDIA_DIR`, `/media2/...` for `MEDIA_DIR_2`, and so on.
 - A relative `play_file` path is now a library path (`<folder name>/...`).
   It used to be resolved against the server's working directory.
 - The audio host serves several speakers at once.
-- To update, `git pull`, then `docker compose up -d --build`. Playlists are
-  lost on a restart, so build them again.
+- To update, `git pull`, then `docker compose up -d --build`.
 
 ### Running from source
 
@@ -352,7 +361,8 @@ docker compose -p mcp-sonos-test --env-file .env.test down
 - Clients trust `certs/test-root.crt`, not the live `certs/root.crt`.
 - The two stacks do not know about each other. Keep the live one idle on the
   speakers you test with.
-- `down` keeps the volumes (certificate and voice); `down -v` deletes them.
+- `down` keeps the volumes (certificate, voice, saved playlists, speech);
+  `down -v` deletes them.
 
 ### Migrating from the `uvx` stdio setup
 
@@ -392,11 +402,16 @@ To stay on stdio instead, pin the last stdio version, v0.6.1:
 - **Speakers split off by an announcement or other audio stay silent.** With
   `detach` (the default), bystanders are stopped and groups are not rebuilt.
 - **A song stopped in its last 5 s counts as finished**, so the playlist
-  moves on.
-- **Playlists are lost on any restart**, and the speech cache when the
-  container is recreated.
-- **A restart during `say` or `play_url`** can leave speakers regrouped, or
-  the music not resumed.
+  moves on. So does one found stopped after a gap of at most 20 s in which it
+  would have got that far.
+- **A speaker that drops off the network** costs no song if it is back within
+  5 minutes (24 hours when paused): the music is held as `recovering` and
+  continues from where it was last seen. A speaker plays about 50 s from its
+  buffer, so some may be heard again, and someone who pressed stop on the
+  speaker meanwhile hears it start once more. After that time the playlist is
+  no longer playing; it stays saved.
+- **A restart during `say` or `play_url`** can leave speakers regrouped, and
+  clips and announcements are not resumed (see below).
 - **Speakers and clients cannot be told apart by address**: requests reach the
   containers from Docker's gateway.
 
@@ -404,8 +419,9 @@ To stay on stdio instead, pin the last stdio version, v0.6.1:
 
 With Docker Compose, set these in `.env` next to `compose.yaml`; only
 `HOST_IP` is required. Compose fixes `MCP_HOST`, `MCP_PORT`, `MCP_TOKEN_FILE`,
-`AUDIO_PORT` (from `SERVICE_AUDIO_PORT`), `AUDIO_MEDIA_ROOT`, and
-`PIPER_DATA_DIR` to match its ports and mounts. When running from source, export variables in your shell. See
+`AUDIO_PORT` (from `SERVICE_AUDIO_PORT`), `AUDIO_MEDIA_ROOT`,
+`PIPER_DATA_DIR`, `MCP_STATE_DIR` (`/data/state`), and `SPEECH_DIR`
+(`/data/speech`) to match its ports and mounts. When running from source, export variables in your shell. See
 `.env.example`.
 
 | var | default | when to set it |
@@ -417,7 +433,7 @@ With Docker Compose, set these in `.env` next to `compose.yaml`; only
 | `MEDIA_DIR_2` ... `MEDIA_DIR_8` | _(unset)_ | Compose only: more music folders, mounted read-only as `/media2` ... `/media8`. |
 | `SERVICE_HTTPS_PORT` | `8443` | Compose only: published HTTPS port. Change it for a [test stack](#running-a-test-stack). |
 | `SERVICE_AUDIO_PORT` | `8765` | Compose only: published audio-host port, also used as `AUDIO_PORT` inside the container. |
-| `SERVICE_UID` | `1000` | Compose only: user ID the service runs as. Must be able to read `secrets/token`. After changing it, rebuild and remove the voices volume. |
+| `SERVICE_UID` | `1000` | Compose only: user ID the service runs as. Must be able to read `secrets/token`. After changing it, rebuild and remove the `voices`, `state`, and `speech` volumes (removing `state` deletes the saved playlists). |
 | `EXTRACT_FETCH_TIMEOUT_SECONDS` | `15` | Timeout for fetching a web page in `playlist_from_page`. |
 | `SONOS_IPS` | _(empty — zero-config discovery)_ | Comma-separated **seed** IPs, tried in order. The first one that answers is expanded to the whole visible household (not restricted to just the listed IPs) — this is a way *in* on networks where the default bounded scan or SSDP can't reach the speakers, not an exhaustive allow-list. Unlisted household members are no longer hidden. Set it for deterministic startup, or when neither the scan nor SSDP works from this host (isolated guest VLANs, some Docker/VPN setups). Get the IPs from your router or the Sonos app. |
 | `SONOS_SCAN_NETWORKS` | _(derived from `HOST_IP`'s network, clamped to /24)_ | Comma-separated CIDRs (each `/16` or narrower) that override the default bounded subnet scan (stage 2 of discovery, used when no seed answers). Set this when the default derivation picks the wrong network, or to point the scan at a different subnet than this host's own. |
@@ -427,6 +443,9 @@ With Docker Compose, set these in `.env` next to `compose.yaml`; only
 | `PLAY_URL_RESUME_TIMEOUT_SECONDS` | `3600` | How long the background watcher waits for a `play_url`/`play_file` clip to end before it gives up returning to the native Sonos queue the clip interrupted. No call waits for this. |
 | `PIPER_VOICE` | `en_US-lessac-medium` | Any [Piper voice](https://huggingface.co/rhasspy/piper-voices). Format: `<lang>-<speaker>-<quality>`. Higher quality voices are larger; "medium" is a good balance (~60 MB). |
 | `PIPER_DATA_DIR` | `~/.cache/mcp-sonos/voices` | Where voice models are cached. Set this if you want the cache to persist somewhere specific (e.g., a shared volume across container restarts). |
+| `MCP_STATE_DIR` | _(unset — playlists kept in memory only)_ | Private folder for saved playlists (`playlists.json`), what is playing (`playing.json`) and the key behind song URLs (`secret`). Compose keeps it on the `state` volume. It must not be the speech folder or inside it. |
+| `SPEECH_DIR` | `mcp-sonos-audio` in the system temporary folder | Where synthesized speech is kept and served from. Compose keeps it on the `speech` volume. |
+| `SPEECH_CACHE_MB` | `500` | Size limit of synthesized speech, about 3 hours. Over it, the least recently used files are deleted, except speech in saved playlists and speech used in the last hour. Saved playlists may use at most this much; adding more is refused. |
 
 The default voice (`en_US-lessac-medium`) is pinned to a known SHA-256
 and verified on download and on the first use of an existing cached
@@ -594,10 +613,12 @@ Read these before you wire the server into an agent — they save real time.
   speakers are at home."
 - **Audio server is unauthenticated.** Anyone on the LAN who can reach the
   port and knows a URL can fetch that file. It serves only two things:
-  synthesized speech, and songs that have been added to a playlist or played
-  with `play_file` since the server started. Songs are served from the music
-  folders under random URLs, which stop working on restart; other files in
-  those folders cannot be fetched, and nothing can be listed. The Windows
+  synthesized speech, and songs that are in a saved playlist, or have been
+  added to one or played with `play_file` since the server started. Songs are
+  served from the music folders under unguessable URLs. With `MCP_STATE_DIR`
+  set, a song keeps its URL across restarts; delete the `secret` file there
+  and restart to revoke every song URL. Other files in those folders cannot be
+  fetched, and nothing can be listed. The Windows
   Firewall rule scopes the port to your subnet, but on a hostile LAN treat
   the audio host as public.
 - **Discovery cache is 30 s, with one built-in early refresh.** A speaker
@@ -620,12 +641,42 @@ Read these before you wire the server into an agent — they save real time.
   expose only the stream URL, not the current song's metadata. ICY
   metadata parsing isn't implemented (SoCo doesn't do it either).
 
+### What survives a restart
+
+- **Playlists**, always (with `MCP_STATE_DIR`).
+- **A playlist playing or paused on the worker engine** (any with library songs
+  or speech) is under control again after the start. A speaker still playing
+  its song is left alone. One that stopped plays on from about where it was, if
+  the service was away less than 5 minutes; a paused one waits for `resume` for
+  24 hours. A speaker that has moved on to something else is left alone. Until
+  its speaker is found, `playlist_status` shows `recovering: true`, and `stop`,
+  `pause` and `playlist_delete` already work, by speaker name.
+- **Volume** changed by a `say` that was cut off by the restart is put back,
+  unless someone has changed it since.
+- **Native queues and radio** play on the speaker by themselves and are not
+  saved. `resume` on radio paused before a restart may be refused: play it
+  again.
+- **Not resumed:** `play_url`/`play_file` clips, announcements, and the
+  regrouping done for them.
+- **Given up on:** a playlist whose current song was removed, and playback the
+  service recovered three times without then staying up for a minute, so that
+  a crash cannot repeat for ever. Three quick restarts in a row drop it too.
+
 ### Playlist limitations
 
-- **In-memory only.** Playlists vanish on server restart, and library song
-  URLs stop working. No
-  persistence. All connected clients share them. Treat them as scratch
-  space.
+- **Saved in `MCP_STATE_DIR`** (Compose sets it); without it they are kept
+  in memory only. All connected clients share them. A changing call returns
+  once the change is written; if it cannot be, the change still applies and
+  the response carries `saved: false` and `save_error`. A state file that
+  cannot be read is renamed aside and the service starts without it.
+- **Items** have an `id`. A library song or speech item is saved as what it
+  is, not as a URL, so it follows a change of `HOST_IP` or the audio port.
+  Missing speech is synthesized again. A song whose file is missing stays in
+  the list with `available: false` and is passed over. A URL on the service's
+  own audio host is accepted only if it names a known song or speech file.
+- **Limits:** 200 playlists, 2,000 items in each, 20,000 in all, and
+  `SPEECH_CACHE_MB` of saved speech. An add that would go over is refused and
+  changes nothing.
 - **Two engines; routing is automatic.** `playlist_play` inspects the
   playlist URLs and picks the engine:
   - **Native Sonos queue** (`engine: "native_queue"`) — all URLs are
@@ -671,9 +722,12 @@ Read these before you wire the server into an agent — they save real time.
 
 ### Operational
 
-- **TTS cache grows unbounded** in `/tmp/mcp-sonos-audio/` (inside the
-  container with Compose). Prune it periodically, or recreate the container
-  with `docker compose up -d --force-recreate sonos`.
+- **Health and self-restart.** `/healthz` (inside the container, not through
+  Caddy) returns 503 with a reason when the audio host does not answer within
+  3 s, or one speaker command has held the control lock for over 10 minutes.
+  The server asks itself every 15 s and, after 4 failures in a row, logs its
+  threads' stacks and exits, so that Docker restarts it. Unreachable speakers
+  and a failing disk do not count. From source nothing restarts it.
 - **Single process, single audio host.** Run one instance per household.
   Two would fight over ports, and over the speakers.
 
@@ -710,7 +764,7 @@ no Sonos cloud involved.
   (default 50, max 200) and `offset`; albums and songs return `total`, and
   `library_folders` returns `unreadable_total` (its paging covers unreadable
   files only)
-- Playlists (in-memory, named):
+- Playlists (saved, named):
   `playlist_create`, `playlist_add(name, url?, text?, title?, file?, album?)`
   (exactly one of `url`, `text`, `file`, or `album`; `file` is a song `path`,
   `album` an `album_id`, `text` a spoken DJ segment, max 1000 chars),
@@ -724,7 +778,12 @@ no Sonos cloud involved.
   returns `engine` (`native_queue` or `worker`), `playlist_next`,
   `playlist_previous`, `playlist_stop`, `playlist_status` (any of these
   four accept any speaker in the group `playlist_play` formed, not just
-  its coordinator), plus `playlist_list`/`get`/`remove`/`clear`/`delete`
+  its coordinator), plus `playlist_list`/`get`/`remove`/`clear`/`delete`.
+  `playlist_create` errors on an existing name: read it with `playlist_get`,
+  add to it, or clear or delete it. An item with `available: false` has lost
+  its file and is passed over. Playlists have size limits, speech included;
+  an add over one is refused with an error naming it. `saved: false` means the change applies now but
+  would be lost at a restart; tell the user
 
 ## How to use it well
 
@@ -803,8 +862,10 @@ no Sonos cloud involved.
     restart; `playlist_status`, `playlist_next`,
     `playlist_previous`, and `playlist_stop` work even after a restart
     by driving the live coordinator directly. With `worker`, playback
-    runs in-process and stops if the server restarts. Playlists are
-    in-memory only (no persistence across server restart). Adding items
+    runs in-process and is picked up again after a server restart: it carries
+    on if the service is back within 5 minutes (24 hours when paused). While
+    `playlist_status` shows `recovering: true`, do not start it again. Adding
+    items
     to a playlist that is still playing on the **worker engine** works:
     the worker picks up appended items when it reaches the end of what
     it has scheduled. If the playlist has already finished, appended
@@ -873,6 +934,13 @@ no Sonos cloud involved.
 
 ## Error handling
 
+"Speaker '...' cannot be reached" means it is off the network or powered off.
+Do not retry in a loop: its music is held (`playlist_status` shows
+`recovering: true`, as it does just after the service restarts) and continues by itself when the speaker is back within 5
+minutes. A `resume` is carried out then. `stop` still ends the music then, and a `pause` still takes effect,
+though both report the error; `next` and `previous` do nothing until it
+answers. Tell the user.
+
 Unknown speaker names return an error listing the valid names — surface
 that to the user verbatim rather than guessing. `NoSpeakersFound` means
 discovery itself failed (no speakers visible at all) — its message names
@@ -915,7 +983,10 @@ mcp_sonos/
 - Playlist routing: `playlist_play` checks whether any URL is
   MCP-hosted (same `host_ip:audio_port` as this server). All-external
   → native Sonos queue (survives restarts). Any local/MCP-hosted URL
-  → worker thread (requires this process to stay alive).
+  → worker thread (needs this process; resumed after a restart).
+- Playlists are saved as JSON by one writer thread (`_store.py`) and loaded
+  before the audio port opens. Worker sessions and the volumes changed for
+  speech are kept the same way in `playing.json`.
 - `say()` runs each announcement on its own thread in a line
   (`_line.py`), then puts the music back. `play_url()` resumes a native queue
   from a background watcher. Seek failure falls back to start-of-track.
@@ -929,16 +1000,11 @@ Hardening ideas for when this gets picked back up:
 
 - **Stream proxy / transcoder** (ffmpeg-based) so HLS and finicky AAC
   stations Just Work. New tool: `play_radio(speakers, url, title)`.
-- **Playlist persistence** — playlists currently live only in RAM and
-  vanish on server restart. A small SQLite store or JSON file would
-  let "morning_mix" survive across restarts.
 - **Sonos Favorites + TuneIn** read-only access, so the agent can say
   "play the radio station I favorited."
 - **ICY metadata parsing** so `now_playing` for radio streams returns
   the actual song title.
 - ~~**`say` with snapshot/restore**~~ — **Done** (1.2.0).
-- **TTS cache eviction** (LRU or age-based) so `/tmp/mcp-sonos-audio/`
-  doesn't grow forever.
 - **Authenticated audio host** so speech and songs aren't fetchable by
   anyone on the LAN who knows the URL.
 - **Multi-household support** — current code assumes one Sonos system

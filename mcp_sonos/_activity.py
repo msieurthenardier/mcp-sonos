@@ -13,7 +13,12 @@ Two things live here:
 - **Activities**, in two layers. `MUSIC` is what a speaker is playing;
   `ANNOUNCEMENT` sits on top of it and never replaces it. A `held` music
   activity has at least one hold on it (an announcement, a grouping call),
-  each with its own token; it stays held until all are released.
+  each with its own token; it stays held until all are released. A hold has a
+  kind: `speech`, `group`, or `recover` (the speaker could not be reached;
+  one per activity, so one owner).
+
+`on_change` is called after every change, under the registry's lock, so it
+must not wait or take a lock that can wait for this one.
 
 Every state change raises the activity's `version`: a background thread that
 read a speaker outside the lock compares it before acting on what it read.
@@ -35,6 +40,11 @@ ENDED = "ended"
 # Layers.
 MUSIC = "music"
 ANNOUNCEMENT = "announcement"
+
+# Hold kinds.
+SPEECH = "speech"
+GROUP = "group"
+RECOVER = "recover"  # also the token of the one recovery hold
 
 # Claim kinds.
 HALT = "halt"  # stop, pause
@@ -83,9 +93,18 @@ class Activity:
     # rise leaves the rest to the announcement.
     interruptions: int = 0
     end_reason: Optional[str] = None
+    # A `pause` that could not be sent: recovery sends it.
+    unsent_pause: bool = False
+    # A `resume` of recovering playlist music not carried out yet; a `pause`
+    # withdraws it. (Anything else keeps its resume as `step`.)
+    unsent_resume: bool = False
+    # For recovery of anything but a playlist: when the outage started, and
+    # the command still to send, if any.
+    since: Optional[float] = None
+    step: Any = None
     done: threading.Event = field(default_factory=threading.Event, repr=False)
     _under_hold: str = field(default=PLAYING, repr=False)
-    _holds: dict = field(default_factory=dict, repr=False)  # token -> speech?
+    _holds: dict = field(default_factory=dict, repr=False)  # token -> kind
 
     @property
     def ended(self) -> bool:
@@ -93,7 +112,16 @@ class Activity:
 
     @property
     def speech_held(self) -> bool:
-        return any(self._holds.values())
+        return SPEECH in self._holds.values()
+
+    @property
+    def recovering(self) -> bool:
+        return not self.ended and RECOVER in self._holds
+
+    @property
+    def only_recovering(self) -> bool:
+        """Nothing else holds it, so recovery may act."""
+        return not self.ended and set(self._holds) == {RECOVER}
 
     @property
     def paused_underneath(self) -> bool:
@@ -112,6 +140,7 @@ class ActivityRegistry:
         self._numbers = itertools.count(1)
         self._claims: dict[tuple[str, str], int] = {}  # (uid, kind) -> seq
         self._activities: list[Activity] = []  # live ones only
+        self.on_change = lambda: None
 
     # ---- arrival -----------------------------------------------------------
 
@@ -166,6 +195,7 @@ class ActivityRegistry:
                 elif layer == MUSIC and old.layer == ANNOUNCEMENT:
                     self._end(old, TAKEN)
             self._activities.append(new)
+            self.on_change()
         return new
 
     def cancel(
@@ -197,16 +227,21 @@ class ActivityRegistry:
                 if activity.seq >= seq or not activity.members & uids:
                     continue
                 activity.no_return = True
+                activity.unsent_resume = False
                 if activity.layer == ANNOUNCEMENT:
                     self._end(activity, HALTED)
                 elif activity.state == PLAYING:
                     activity._set(PAUSED)
                     paused.append(activity)
+                    self.on_change()
                 elif activity.state == HELD:
                     if activity.speech_held and activity._under_hold == PLAYING:
                         self._end(activity, HALTED)
                     else:
+                        if activity._under_hold == PLAYING:
+                            paused.append(activity)
                         activity._under_hold = PAUSED
+                        self.on_change()
         return paused
 
     def unpause(self, activity: Activity, version: Optional[int] = None) -> bool:
@@ -215,25 +250,73 @@ class ActivityRegistry:
             if activity.state != PAUSED or version not in (None, activity.version):
                 return False
             activity._set(PLAYING)
+            self.on_change()
             return True
+
+    def undo_pause(self, activity: Activity) -> None:
+        """A `pause` the speaker refused: held or not, it plays again."""
+        with self._lock:
+            if activity.state == HELD:
+                activity._under_hold = PLAYING
+            elif activity.state == PAUSED:
+                activity._set(PLAYING)
+            else:
+                return
+            self.on_change()
 
     def hold(self, activity: Activity, token: object, *, speech: bool = False) -> None:
         with self._lock:
             if activity.state == ENDED:
                 return
-            if activity.state != HELD:
-                activity._under_hold = activity.state
-                activity._set(HELD)
-            activity._holds[token] = speech
+            self._hold(activity, token, SPEECH if speech else GROUP)
             if speech:
                 activity.interruptions += 1
                 activity.version += 1
+            self.on_change()
+
+    def _hold(self, activity: Activity, token: object, kind: str) -> None:
+        if activity.state != HELD:
+            activity._under_hold = activity.state
+            activity._set(HELD)
+        activity._holds[token] = kind
+
+    def recover(self, activity: Activity) -> bool:
+        """Hold `activity` as recovering. False if it has ended or already is,
+        so only one caller gets to recover it."""
+        with self._lock:
+            if activity.state == ENDED or RECOVER in activity._holds:
+                return False
+            self._hold(activity, RECOVER, RECOVER)
+            self.on_change()
+            return True
+
+    def recovered(self, activity: Activity) -> bool:
+        """Release the recovery hold, unless another hold is still there."""
+        with self._lock:
+            if activity.state == ENDED or set(activity._holds) != {RECOVER}:
+                return False
+            activity._holds.clear()
+            activity._set(activity._under_hold)
+            self.on_change()
+            return True
+
+    def resume_held(self, activity: Activity) -> None:
+        """`resume` of held music, which `unpause` leaves alone: it plays when
+        the holds are gone, and an unsent pause is withdrawn."""
+        with self._lock:
+            if activity.state == HELD:
+                activity._under_hold = PLAYING
+                activity.unsent_pause = False
+                activity.since = None  # the outage is counted from now
+                activity.version += 1
+                self.on_change()
 
     def release(self, activity: Activity, token: object) -> None:
         with self._lock:
             activity._holds.pop(token, None)
             if activity.state == HELD and not activity._holds:
                 activity._set(activity._under_hold)
+            self.on_change()
 
     def end(self, activity: Activity, reason: Optional[str] = None) -> None:
         with self._lock:
@@ -246,10 +329,17 @@ class ActivityRegistry:
         activity.done.set()
         if activity in self._activities:
             self._activities.remove(activity)
+            self.on_change()
 
     def set_members(self, activity: Activity, members: Iterable[str]) -> None:
         with self._lock:
             activity.members = {activity.owner, *members}
+            self.on_change()
+
+    def touch(self, activity: Activity) -> None:
+        """Something was sent for it: an earlier read says nothing."""
+        with self._lock:
+            activity.version += 1
 
     def move(
         self, activity: Activity, owner: str, members: Iterable[str], speaker: Any
@@ -259,6 +349,7 @@ class ActivityRegistry:
             activity.owner, activity.speaker = owner, speaker
             activity.members = {owner, *members}
             activity.version += 1
+            self.on_change()
 
     def containing(self, uid: str) -> list[Activity]:
         """Every live activity, of either layer, that includes `uid`."""

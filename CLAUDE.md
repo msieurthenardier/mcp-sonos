@@ -10,7 +10,7 @@ with a required bearer token, packaged with Caddy (HTTPS) in Docker
 Compose. There is no stdio transport. Tools span discovery, transport, volume,
 grouping, TTS announcements, maintenance (reboot), live-radio streaming
 (`play_stream`), web-page playlist extraction (`playlist_from_page`), a music
-library over read-only folders, and in-memory playlists. Designed to be
+library over read-only folders, and saved playlists. Designed to be
 driven by an agentic system, not a human CLI.
 
 ## Commands
@@ -73,8 +73,9 @@ does input validation via Pydantic `Annotated[..., Field(...)]`, then
 delegates to `controller`. **Never put business logic in `server.py`** —
 the controller is testable standalone (no MCP, no transport) and any new
 behavior belongs there. `server.py` also owns the process wiring: the
-unauthenticated `/healthz` route (liveness only, registered once at
-import) and `main()`, which loads the token and bind address through
+unauthenticated `/healthz` route (asks `controller.health` through the
+module's `health_provider`, which `main()` sets; registered once at import),
+the watchdog (started by `main()` only) and `main()`, which loads the token and bind address through
 `_startup.py` **before** building the controller, attaches the verifier to
 `mcp.auth`, and runs stateless Streamable HTTP. `mcp` is module-global, so
 tests that set `mcp.auth` or register tools on it must restore it.
@@ -83,7 +84,8 @@ tests that set `mcp.auth` or register tools on it must restore it.
 per process. Owns:
 - Cached speaker list (30 s TTL, refreshed lazily by `_speakers_fresh`)
 - The audio HTTP host (started at init, lives for the process)
-- The TTS cache directory
+- The speech folder (`cache_dir`; `SPEECH_DIR`)
+- The `Store` (`_store.py`, `MCP_STATE_DIR`)
 - The `MusicLibrary` (music folder settings and index, `library.py`)
 - The `PlaylistManager`
 
@@ -98,7 +100,8 @@ below guarantees.
 ### Locks
 
 Synchronous tools run on worker threads, so calls overlap. Shared pieces
-live in **`mcp_sonos/_coordination.py`** (a cycle-free leaf).
+live in **`mcp_sonos/_coordination.py`** (a cycle-free leaf; it imports only
+`_reach`).
 
 - **Control lock** (`ControlLock`, one per `SonosController`, re-entrant,
   injected into `PlaylistManager`). Every regroup, every transport command
@@ -125,13 +128,22 @@ live in **`mcp_sonos/_coordination.py`** (a cycle-free leaf).
   previous list; after an invalidation they wait. Invalidation raises a
   generation number, so a discovery that started earlier cannot mark its
   list fresh.
-- **Order**: control, then one leaf (topology, `PlaylistManager._lock` or
-  the activity registry's lock),
+- **Order**: control, then one leaf (topology, `PlaylistManager._lock`, the
+  speech lock, or the activity registry's lock),
   never two leaves at once. `uid` and `player_name` reads can poll, so
   capture them before taking `PlaylistManager._lock`.
 
-SoCo's request timeout is lowered from 20 s to 10 s: an unplugged speaker
-adds one timeout per call to it, and callers wait for each other.
+SoCo's request timeout is lowered from 20 s to 3 s to connect and 10 s for the
+answer (`requests`' tuple): an unplugged speaker adds one timeout per call to
+it, and callers wait for each other. A network blip hangs a connect until that
+timeout.
+
+A connection that was never made (`_reach.never_connected`: connect timeout,
+refused, no route) is tried once more after 0.3 s, for every UPnP action,
+commands included, since nothing was sent: `_coordination` wraps
+`Service.send_command` at class level. A read timeout, a reset or any answer is
+never repeated. An unplugged speaker so costs about 6.3 s per call, under the
+control lock too (as a longer timeout would).
 
 Three helpers in `_coordination.py` (imported into `controller.py` under these
 names) are non-obvious but load-bearing:
@@ -143,6 +155,22 @@ names) are non-obvious but load-bearing:
 Every method that touches `speaker.group.coordinator` or
 `speaker.group.members` must go through one of these, otherwise rapid
 grouping changes will produce `AttributeError: NoneType ...` crashes.
+
+### Saved playback
+
+**`mcp_sonos/_store.py`** writes `playlists.json` and `playing.json` with one
+writer thread; `changed(name)` is safe under any lock, `wait()` needs none.
+Every registry change and every change to a worker session raises it, and each
+tool that changes what plays waits for the write (`@saves`, or `respond`).
+
+`playing.json` holds one record per live worker session, and the volumes
+speech changed (`_resume.Volumes`, one table for the whole service).
+`__init__` restores records as sessions whose activity is `recovering`
+(`restore_playing`), with a `_resume.Placeholder` standing in for the speaker;
+only `server.main()` calls `resume_playback()`, which starts the workers, so a
+controller built by a script or test sends nothing by itself. Recovery is the
+same code as for a network drop. `good` is monotonic; `alive_at` is wall
+clock, for the record.
 
 ### Activities: the newest request wins
 
@@ -182,6 +210,57 @@ lock) records per speaker UID what the service is playing. One
 - **Queue return**: only for a coordinator on its own queue (`CurrentURI`
   `x-rincon-queue:<own UID>#0`; followers report `PLAYING` whatever the group
   does). A `pause` cancels it.
+
+### Recovery: a speaker that cannot be reached
+
+**`mcp_sonos/_reach.py`** (leaf) is the one meaning of "unreachable":
+connection errors, timeouts, no route, `NoSpeakersFound`, also behind our own
+errors (`raise ... from`). A UPnP or HTTP answer is a refusal. Every `except`
+around a speaker call that would end or skip music must ask `unreachable()`
+first. Public methods taking a name carry `@names_speaker`.
+
+- **The hold.** Unreachable music gets the `recover` hold
+  (`ActivityRegistry.recover`): one per activity, so one owner; holds have the
+  kinds `speech`, `group`, `recover`. Recovery waits while another kind is
+  there. `PlaylistManager.recover` starts it: the playlist worker takes its
+  own (`_recover`, entered from `_wait_while_paused`, reached from
+  `_watch_item`); a queue, stream or clip gets one short-lived thread
+  (`_recover_other`) that sends an unsent pause or `activity.step`, the
+  command still to send.
+- **A first song never sent** goes to a speaker still on exactly what it was
+  on at the start (`session.before`): the command was lost, not overridden.
+- **What it does** when the speaker answers: raw reads (`coordinator_of` and
+  `group_member_uids_of` hide failures), outside the control lock and again
+  under it, then follow the song, play on, send the song that never arrived,
+  or end (something else, or a follower). `_act` is the table.
+- **Position**: the last one read. A poll reads the track before the transport
+  state, so that `PLAYING` vouches for the position (the other order gave
+  position 0 for a song ending between the reads, and it was played again). Only with at most
+  `STOPPED_EARLY_SECONDS` left does the playlist move on; a song that would
+  have got there since it was last read playing, at most `ENDED_GAP_SECONDS`
+  (20 s, less than the speaker's buffer) ago, ended by itself (`_ran_out`, in
+  the poll and in `_act`; not for a restored record). For 60 s after a
+  gap, one healthy `STOPPED` is the speaker's buffer running out and is played
+  on once.
+- **A gap** is over 5 s without a good reading, so a suspended host counts.
+  Tries come after 1, 2, then every 5 s; given up after 5 minutes (paused: 24
+  hours). Recovery itself never waits or retries under the control lock (the one
+  connect retry inside a call is part of that call's timeout).
+- **Calls meanwhile**: `stop` ends the music even if it cannot be sent; an
+  unsent `pause` stays in force (`unsent_pause`). A `resume` withdraws it and
+  is remembered until carried out, through further drops (a playlist:
+  `unsent_resume`, also saved; a queue, stream or clip: `activity.step`); a
+  later `pause` or `stop` withdraws it. Before a step is sent, recovery checks
+  the speaker is not already playing it (only the answer was lost); then only
+  a queue's play mode and a forward seek follow, and nothing after a resume
+  that had not reloaded. A `resume` on a speaker left
+  on our speech loads the music again. A noted
+  song position (`session.resume`) belongs to one item. `next`/`previous`
+  raise; new music replaces it (`_Request.start` and
+  `play` read first, so a failed call leaves it); `say` and grouping leave it.
+- **Announcements** that cannot note or give back music hand it to recovery
+  (`_lose`) and leave the line. Volumes still owed stay in
+  `playlists.volumes`.
 
 ### Announcements
 
@@ -355,9 +434,12 @@ plays HTTP URIs, not local paths, so we host audio on a port in
 guarding inbound traffic into WSL2 covers exactly that range — don't widen
 without updating the rule. Two URL kinds share one response path (single
 `Range` requests, `HEAD`, explicit content types, 60 s socket timeout,
-HTTP/1.0, silent disconnects): `/<name>` is the TTS cache, and
+HTTP/1.0, silent disconnects): `/<name>` is the speech folder (each request counts as use), and
 `/m/<random id>.<ext>` is a file registered with `AudioHost.register(path)`,
-served from where it is, never copied. Ids last until restart. A registered
+served from where it is, never copied. The id is an HMAC of the resolved path
+keyed with the store's secret, so it survives a restart (deleting
+`<state>/secret` revokes song URLs; without a state folder the key is per
+process). `identify(url)` says what a URL on this host names. A registered
 file must still resolve inside a music folder on every request (the check,
 `MusicLibrary.contains`, is injected). The registry has its own lock, shared
 by tool and request threads.
@@ -385,8 +467,63 @@ scan counters, the published snapshot, and the running scan's results; no
 file I/O happens under it. One scan at a time, eight daemon reader threads,
 each completed scan publishing a new immutable snapshot.
 
-**`mcp_sonos/playlists.py`** — in-memory named playlists with a
-two-engine playback system.
+**`mcp_sonos/playlists.py`** — named playlists with a two-engine playback
+system.
+
+### Saved state
+
+**`mcp_sonos/_store.py`** is a leaf: versioned JSON files in `MCP_STATE_DIR`
+(unset: nothing is written) and the URL secret. One writer thread does all
+file writing: it notes the change number, calls each file's snapshot function
+(given to `add`), writes a temporary file, flushes and renames it.
+`changed()` only raises the number and is safe under any lock; `wait()`
+(10 s at most) is called with no lock held. A bad or newer file is renamed
+aside, and a partly loaded one copied aside; if that fails, nothing is written.
+
+- Order in `SonosController.__init__`: the audio host is built (port chosen),
+  `playlists.restore()` loads and registers, then `audio.start()`. The port
+  is never open while songs are unregistered.
+- A changing tool returns `playlists.respond(...)`, which waits for the write
+  and adds `saved: false` / `save_error`. New mutating methods must call
+  `self._changed()`.
+- `PlaylistItem.saved()` keeps no hosted URL: a song is its library path
+  (`file`), speech its file name (`speech`); `_host_item` rebuilds the URL, or
+  a `/m/missing-<id>` placeholder. `id` is `compare=False`.
+- Availability (`_available`, `_playable`) reads files and may synthesize, so
+  never under the control lock or `_lock`. `describe` adds `available: false`;
+  the worker passes over such items in the direction of travel. Missing speech
+  is made again by the worker before a start and by `restore_speech()`, which
+  `server.main()` starts.
+- The speech folder is served to the LAN: startup refuses a state folder that
+  is it or inside it.
+
+### Limits and the speech folder
+
+**`mcp_sonos/_speech.py`** (leaf) owns deletion from the speech folder, under
+one per-process lock. `use(path)` is "it is there, so it counts as used now";
+`tts.synthesize`'s cache hit, `identify`, the worker (`_playable`) and the
+audio host call it. Never delete speech any other way, and never hold the lock
+during synthesis. `prune` takes the protected names from a function (saved
+playlists' `speech_names()`; anything else that must keep a file belongs
+there), called before the lock, and deletes only `tts_*.wav` unused for an
+hour. The controller synthesizes through `_synthesize`, which prunes.
+`server.main()` calls `clean_speech_at_startup()` (`.part` files; a prune only
+if `store.intact`).
+
+`PlaylistManager` limits counts (`MAX_PLAYLISTS`, `MAX_PLAYLIST_ITEMS`,
+`MAX_TOTAL_ITEMS`) and saved speech bytes. Each is checked before synthesis
+and again in the hold of `_lock` that changes the list (`_check_commit`), from
+`_speech_sizes`, measured outside the lock. Only a change that raises a
+quantity over its limit is refused; loading never is. A new way of adding must
+go through `_build_within_limits` and `_check_commit`.
+
+### Health
+
+**`mcp_sonos/_health.py`** (leaf). `controller.health()` fails on a control
+lock held over 10 minutes (`ControlLock.held_since`) or an audio host that does
+not answer; it asks no speaker and uses no thread, so busy tools never look
+broken. `watch` asks `/healthz` every 15 s and calls `os._exit` after 4
+failures in a row, counting from the first answer.
 
 ### Two-engine architecture
 
@@ -479,6 +616,9 @@ item at index 0.
   bare construction gets its own.
 - `sleep: Callable[[float], None]` — the wait between verification reads;
   tests replace it.
+- `clock` (monotonic, for intervals) and `wall` (for the saved `alive_at`).
+- `volumes: Optional[Volumes]` and `find_speaker: (uid) -> SoCo | None` — the
+  noted speech volumes, and the lookup for a restored speaker.
 - `library: Optional[MusicLibrary]` and
   `register_file: Optional[Callable[[Path], str]]` — resolve `file`/`album`
   items and give songs hosted URLs (`AudioHost.register`). Without both,
@@ -559,9 +699,10 @@ firmware to discard the title field; any other value preserves it.
 ### Session keying (worker engine)
 
 Sessions are keyed by the originally-named speaker's UID, NOT the
-coordinator's UID. The worker re-resolves the group coordinator on
-every track iteration so the playlist follows the speaker through
-grouping changes. Keying by coordinator UID breaks the moment someone
+coordinator's UID. Every command goes to the speaker's current group
+coordinator (`command_following`), so the playlist follows the speaker
+through grouping changes; the session keeps the speaker object, so it needs
+no lookup by name. Keying by coordinator UID breaks the moment someone
 groups the speaker (the lookup goes to a different key) — this was
 the first design and it crashed immediately during multi-test runs.
 If you refactor, preserve the speaker-UID keying invariant.

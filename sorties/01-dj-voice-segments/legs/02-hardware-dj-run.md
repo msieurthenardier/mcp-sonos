@@ -60,7 +60,7 @@ anything the run surfaces.
    If it is still unreachable, set `[BLOCKED:hardware-unreachable]` and stop.
 2. Record Kitchen's pre-run volume.
 3. Run the smoke command above. Capture the full output to
-   `/tmp/claude-1000/-home-cprch-projects-mcp-sonos/09563edd-da95-40c5-99a8-fe73f3d20b5c/scratchpad/dj-smoke-{n}.log`
+   `<scratch directory>/dj-smoke-{n}.log`
    (outside the repo; never commit it).
 4. On failure, diagnose from the logs. Distinguish a harness or apparatus
    fault (timing in the smoke script) from a product fault, and fix the

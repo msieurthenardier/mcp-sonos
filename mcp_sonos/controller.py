@@ -25,6 +25,7 @@ from urllib.parse import unquote
 from soco import SoCo
 from soco import config as soco_config
 
+from . import _health, _speech
 from . import speakers as sp
 from . import targeting
 from ._activity import (
@@ -46,6 +47,7 @@ from ._coordination import (
     ControlLock,
     GroupingError,
     clear_zgs_cache,
+    command_following,
     coordinator_of as _coordinator_of,
     current_uri,
     play_at,
@@ -54,12 +56,16 @@ from ._coordination import (
     group_members_of as _group_members_of,
     topology_lock,
 )
+from ._reach import SpeakerUnreachable, names_speaker, unreachable
 from ._extract import extract_audio_urls
 from ._urls import validate_http_url
 from ._line import AnnouncementLine, Ticket
+from ._startup import StartupError
+from ._store import Store
 from .audio_host import AudioHost
 from .library import MusicLibrary, parse_roots
-from .playlists import PlaylistManager, clock_seconds
+from .playlists import PlaylistManager, clock_seconds, saves
+from ._resume import Placeholder
 from .tts import synthesize
 
 
@@ -86,8 +92,14 @@ log = logging.getLogger(__name__)
 
 # SoCo's default is 20s. An unplugged speaker adds one timeout to every call
 # to it, and calls that change what speakers do wait for each other.
+# `requests` takes (connect, answer). Connecting is quick on a LAN, and a new
+# connection works at once after a short network blip, so give up early.
+SOCO_CONNECT_TIMEOUT_SECONDS = 3
 SOCO_REQUEST_TIMEOUT_SECONDS = 10
-soco_config.REQUEST_TIMEOUT = SOCO_REQUEST_TIMEOUT_SECONDS
+soco_config.REQUEST_TIMEOUT = (
+    SOCO_CONNECT_TIMEOUT_SECONDS,
+    SOCO_REQUEST_TIMEOUT_SECONDS,
+)
 
 
 # How long the end of a speech is awaited when its length cannot be read from
@@ -286,6 +298,9 @@ class _Request:
         """Register the activity, before the first command."""
         self.uids |= {c0.uid, *members}
         self.check()
+        old = self.activities.on(c0.uid)
+        if old and old.recovering:
+            c0.get_current_transport_info()  # fails here, leaving it to come back
         self.activity = self.activities.start(
             kind, c0.uid, members, self.seq, speaker=c0, **kwargs
         )
@@ -331,19 +346,34 @@ class SonosController:
     """Stateful controller: speakers cache + music library + audio host."""
 
     def __init__(self, cache_dir: Path | None = None, audio_port: int | None = None):
-        self.cache_dir = Path(cache_dir or tempfile.gettempdir()) / "mcp-sonos-audio"
+        # The speech folder.
+        speech_dir = os.environ.get("SPEECH_DIR", "").strip()
+        if cache_dir or not speech_dir:
+            self.cache_dir = Path(cache_dir or tempfile.gettempdir()) / "mcp-sonos-audio"
+        else:
+            self.cache_dir = Path(speech_dir).expanduser()
+        state_dir = os.environ.get("MCP_STATE_DIR", "").strip()
+        state = Path(state_dir).expanduser() if state_dir else None
+        # The audio host serves the speech folder to the whole LAN.
+        if state and state.resolve().is_relative_to(self.cache_dir.resolve()):
+            raise StartupError(
+                "MCP_STATE_DIR must not be the speech folder (SPEECH_DIR) or inside it: "
+                "the audio host would serve the saved state"
+            )
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.speech_limit_mb = _speech.limit_mb(os.environ)
         self._host_ip = sp.lan_host_ip()
         # Folder settings are parsed now and checked when used. No scan starts
         # here: `server.main()` calls `library.start()`.
         self.library = MusicLibrary(parse_roots(os.environ))
+        self.store = Store(state)
         self.audio = AudioHost(
             self.cache_dir,
             host_ip=self._host_ip,
             port=audio_port,
             contains=self.library.contains,
+            secret=self.store.secret(),
         )
-        self.audio.start()
         self._speakers: list[SoCo] = []
         self._speakers_ts: float = 0.0
         # See CLAUDE.md "Locks". The discovery lock admits one discovery at a
@@ -355,6 +385,8 @@ class SonosController:
         self._control = ControlLock()
         # What is playing, and which request came last (`_activity.py`).
         self.activities = ActivityRegistry()
+        # Name (casefolded) -> speaker, as last resolved.
+        self._known: dict[str, SoCo] = {}
         self._clip_watchers: list[threading.Thread] = []
         self._line = AnnouncementLine()
         self._announcements: list[threading.Thread] = []
@@ -368,17 +400,76 @@ class SonosController:
             synthesize_voice=self._synthesize_voice_url,
             library=self.library,
             register_file=self.audio.register,
+            audio=self.audio,
+            store=self.store,
+            ensure_speech=self._ensure_speech,
+            speech_limit_mb=self.speech_limit_mb,
+            find_speaker=self._find_speaker,
         )
+        # Saved songs are registered before the port opens: a speaker may ask
+        # for one the moment it does.
+        self.playlists.restore()
+        for uid, name in self.playlists.restore_playing():
+            self._known[name.casefold()] = Placeholder(uid, name)
+        self.audio.start()
         # Injectable sleep for topology-settle waits; defaults to the real
         # time.sleep so production behavior is unchanged.  Tests patch this to
         # a no-op so the 1.0s settle doesn't dominate the suite wall-clock.
         self._sleep = time.sleep
 
+    def resume_playback(self) -> None:
+        """Start on what was playing when the service went away. For
+        `server.main()` only: nothing else built on a controller sends to
+        speakers on its own."""
+        self.playlists.resume_playback()
+        self.playlists.restore_noted_volumes()
+
+    def wait_saved(self) -> None:
+        self.playlists.wait_saved()
+
+    def respond(self, result: dict) -> dict:
+        return self.playlists.respond(result)
+
+    def _find_speaker(self, uid: str) -> SoCo | None:
+        return next((s for s in self._speakers_fresh() if s.uid == uid), None)
+
     def _synthesize_voice_url(self, text: str) -> str:
         """Playlist voice-item synthesizer: same pipeline `say` uses
         (Piper -> TTS cache -> audio host URL). `synthesize` is looked up as
         a module global at call time so tests can patch it."""
-        return self.audio.url_for(synthesize(text, self.cache_dir).name)
+        return self.audio.url_for(self._synthesize(text).name)
+
+    def _ensure_speech(self, name: str, text: str) -> None:
+        """Make saved speech again if its file is gone."""
+        self._synthesize(text, name=name)
+
+    def _synthesize(self, text: str, **options) -> Path:
+        """`tts.synthesize` into the speech folder, then keep it within bounds."""
+        path = synthesize(text, self.cache_dir, **options)
+        self.prune_speech()
+        return path
+
+    def prune_speech(self) -> None:
+        _speech.prune(self.cache_dir, self.speech_limit_mb << 20, self.playlists.speech_names)
+
+    def clean_speech_at_startup(self) -> None:
+        """For the server only: scripts share the folder and must not delete
+        what it is writing."""
+        _speech.remove_parts(self.cache_dir)
+        # A playlist that did not load may still name files.
+        if self.store.intact:
+            self.prune_speech()
+
+    # ---- health -------------------------------------------------------------
+
+    async def health(self) -> str | None:
+        """Why the service is broken, or None. Speakers are not asked."""
+        since = self._control.held_since
+        if since is not None and time.monotonic() - since > _health.HOLD_LIMIT_SECONDS:
+            return "a speaker command has been stuck for over 10 minutes"
+        if not await _health.audio_answers(self.audio.port):
+            return "the audio host does not answer"
+        return None
 
     # ---- music library ------------------------------------------------------
 
@@ -568,6 +659,25 @@ class SonosController:
         return [_speaker_dict(s) for s in self._speakers_fresh()]
 
     def _resolve(self, name: str) -> SoCo:
+        """The speaker called `name`. One that discovery no longer finds is
+        still found by the name it had, while it has live music."""
+        key = name.strip().casefold()
+        try:
+            found = self._known[key] = self._discover(name)
+        except (sp.SpeakerNotFound, sp.NoSpeakersFound):
+            found = self._known.get(key)
+            if found is None:
+                raise
+            if not self.activities.containing(found.uid):
+                try:
+                    found.player_name
+                except Exception as e:
+                    if unreachable(e):
+                        raise SpeakerUnreachable(name, e) from e
+                raise
+        return found
+
+    def _discover(self, name: str) -> SoCo:
         try:
             return sp.resolve_name(self._speakers_fresh(), name)
         except sp.SpeakerNotFound:
@@ -929,6 +1039,7 @@ class SonosController:
             self._clear_socos_zgs_cache(speakers)
             return sorted(speakers, key=_coordinates)
 
+    @names_speaker
     def now_playing(self, name: str) -> dict:
         s, coord = self._resolve_coordinator(name)
         return {
@@ -954,6 +1065,8 @@ class SonosController:
 
     # ---- transport ----------------------------------------------------------
 
+    @saves
+    @names_speaker
     def play_url(
         self,
         speakers: list[str],
@@ -1128,6 +1241,9 @@ class SonosController:
             foreign = bool(uri) and unquote(uri) != unquote(url)
             if state == "PLAYING":
                 if foreign:  # taken over from outside: nothing comes back
+                    with self._control:  # or recovery was just sending
+                        if activity.version != version:
+                            continue
                     break
                 seen_playing, quiet = True, 0
                 activity.data["seen"] = True
@@ -1135,13 +1251,14 @@ class SonosController:
             quiet = quiet + 1 if state in ("STOPPED", "PAUSED_PLAYBACK") else 0
             if quiet < (2 if seen_playing else CLIP_NEVER_PLAYED_READS):
                 continue
-            if foreign:
-                break
             with self._control:
                 if activity.version != version:
                     continue
+                if foreign:
+                    break
                 self._finish_clip(activity)
-            return
+            if not activity.recovering:
+                return
         # Taken over, cancelled or timed out: give up without interrupting.
         with self._control:  # a newer clip may be inheriting the queue
             activity.data["queue"] = None
@@ -1154,6 +1271,8 @@ class SonosController:
         self.activities.claim(uids, seq, kind)
         return _Request(self.activities, seq, uids)
 
+    @saves
+    @names_speaker
     def play_stream(
         self,
         speakers: list[str],
@@ -1250,8 +1369,9 @@ class SonosController:
                 _send(lambda c: c.stop())
             except (GroupingError, _Replaced, _Held):
                 raise
-            except Exception:
-                pass
+            except Exception as e:
+                if unreachable(e):
+                    raise
             self._sleep(1.5)
             started = False
             for _ in range(3):  # transient 701 retry (radio scheme esp.)
@@ -1262,6 +1382,8 @@ class SonosController:
                 except (GroupingError, _Replaced, _Held):
                     raise
                 except Exception as e:
+                    if unreachable(e):
+                        raise
                     last_reason = str(e)
                     if "701" in last_reason:
                         self._sleep(1.2)
@@ -1356,8 +1478,10 @@ class SonosController:
             result.update(play)
         else:
             result["playing"] = False
-        return result
+        return self.playlists.respond(result)
 
+    @saves
+    @names_speaker
     def playlist_play(
         self,
         speakers: list[str],
@@ -1450,6 +1574,8 @@ class SonosController:
             )
         return result
 
+    @saves
+    @names_speaker
     def play_file(
         self,
         speakers: list[str],
@@ -1489,9 +1615,13 @@ class SonosController:
     # `stop`, `pause`, `resume` and the skips share `PlaylistManager`'s paths,
     # so that these tools and the playlist tools cannot differ.
 
+    @saves
+    @names_speaker
     def pause(self, name: str) -> dict:
         return self._halt(name, "pause")
 
+    @saves
+    @names_speaker
     def stop(self, name: str) -> dict:
         return self._halt(name, "stop")
 
@@ -1504,6 +1634,8 @@ class SonosController:
             result["replaced"] = True
         return result
 
+    @saves
+    @names_speaker
     def resume(self, name: str) -> dict:
         seq = self.activities.next_seq()
         s = self._resolve(name)
@@ -1514,11 +1646,35 @@ class SonosController:
             coord, overtaken = self.playlists.overtaken(s, seq)
             if overtaken:
                 return self._replaced_transport(coord)
+            music = self.activities.on(s.uid) or self.activities.on(coord.uid)
+            recovering = bool(music and music.recovering)
             coord, sess = self.playlists.resume(s)
-        result = {"coordinator": coord.player_name, **_track_state(coord)}
+            if recovering and not sess and music.step is None:
+                music.step = self._resume_step(music)
+        if recovering:  # nothing was sent, and it may not answer a read
+            result = {"coordinator": name, "recovering": True}
+        else:
+            result = {"coordinator": coord.player_name, **_track_state(coord)}
         if sess:
             result["engine"] = "worker"
         return result
+
+    def _resume_step(self, activity: Activity) -> Callable[[], None]:
+        """What carries out a `resume` of a recovering queue, stream or clip.
+        Recovery drops it for a later `pause`, and if it already plays."""
+        def step() -> None:
+            if activity.kind == "stream":
+                self._restart_stream(self._stream_request(activity))
+                return
+            # A pause left it on the speaker; speech took it off.
+            off = activity.displaced or self.playlists.on_speech(activity.speaker)
+            step.reloaded = off
+            if not (off and self.playlists.reload(activity)):
+                command_following(activity.speaker, lambda c: c.play())
+
+        step.resume = True  # recovery treats it apart
+        step.reloaded = False
+        return step
 
     def _resume_stream(self, s: SoCo, seq: int) -> dict | None:
         """A stream cannot be un-paused, only loaded again. Returns None if
@@ -1529,13 +1685,17 @@ class SonosController:
                 return self._replaced_transport(coord)
             self.playlists.refuse_during_announcement(s, coord)
             activity = self.activities.on(s.uid) or self.activities.on(coord.uid)
-            if not activity or activity.kind != "stream":
+            if not activity or activity.kind != "stream" or activity.recovering:
                 return None
             state = coord.get_current_transport_info().get("current_transport_state")
             stream = activity.data
             if state in _AUDIBLE:
                 return None
-            if not activity.displaced and current_uri(coord) != stream["sent"]:
+            if not (
+                activity.displaced
+                or current_uri(coord) == stream["sent"]
+                or self.playlists.on_speech(coord)
+            ):
                 return None
             self.activities.unpause(activity)
             activity.displaced = False
@@ -1563,9 +1723,13 @@ class SonosController:
             result["after_announcement"] = True
         return result
 
+    @saves
+    @names_speaker
     def next_track(self, name: str) -> dict:
         return self._skip(name, "next")
 
+    @saves
+    @names_speaker
     def previous_track(self, name: str) -> dict:
         return self._skip(name, "previous")
 
@@ -1594,6 +1758,7 @@ class SonosController:
 
     # ---- volume -------------------------------------------------------------
 
+    @names_speaker
     def set_volume(self, name: str, level: int) -> dict:
         if not 0 <= level <= 100:
             raise ValueError("volume must be 0..100")
@@ -1601,11 +1766,13 @@ class SonosController:
         s.volume = level
         return {"speaker": s.player_name, "volume": s.volume, "muted": s.mute}
 
+    @names_speaker
     def mute(self, name: str) -> dict:
         s = self._resolve(name)
         s.mute = True
         return {"speaker": s.player_name, "muted": s.mute}
 
+    @names_speaker
     def unmute(self, name: str) -> dict:
         s = self._resolve(name)
         s.mute = False
@@ -1613,6 +1780,7 @@ class SonosController:
 
     # ---- maintenance --------------------------------------------------------
 
+    @names_speaker
     def reboot(self, name: str) -> dict:
         """Reboot a single speaker via its firmware HTTP control port.
 
@@ -1647,8 +1815,10 @@ class SonosController:
         for activity in self.activities.live(MUSIC):
             if activity.speaker is None or not activity.members & touched:
                 continue
-            if activity.speech_held:
-                continue  # the announcement judges it when it gives it back
+            # The announcement judges speech-held music when it gives it back,
+            # and recovery judges its own by the groups it finds.
+            if activity.speech_held or activity.recovering:
+                continue
             seen = self._observe(activity, speakers)
             self.activities.hold(activity, hold)
             before.append((activity, seen))
@@ -1735,6 +1905,8 @@ class SonosController:
                 continue
         return None
 
+    @saves
+    @names_speaker
     def group(self, coordinator: str, members: list[str]) -> dict:
         coord = self._resolve(coordinator)
         coord_name = coord.player_name
@@ -1766,7 +1938,7 @@ class SonosController:
                 if coordinates_others:
                     m.unjoin()
                     time.sleep(0.3)
-                m.join(coord)
+                self._join(m, coord, lambda: None)
                 joined.append(m_name)
             time.sleep(0.5)  # let topology broadcast settle
             group_members = _group_members_of(coord)
@@ -1776,6 +1948,8 @@ class SonosController:
             "group_members": group_members,
         }
 
+    @saves
+    @names_speaker
     def ungroup(self, name: str) -> dict:
         s = self._resolve(name)
         speaker_name = s.player_name
@@ -1786,6 +1960,8 @@ class SonosController:
                 raise GroupingError(f"could not ungroup {speaker_name!r}: {e}") from e
         return {"speaker": speaker_name, "is_coordinator": True}
 
+    @saves
+    @names_speaker
     def partymode(self, coordinator: str) -> dict:
         coord = self._resolve(coordinator)
         speakers = self._speakers_fresh()
@@ -1803,6 +1979,7 @@ class SonosController:
             group_members = _group_members_of(coord)
         return {"coordinator": coord_name, "group_members": group_members}
 
+    @saves
     def dissolve_all_groups(self) -> dict:
         speakers = self._speakers_fresh()
         failed: list[str] = []
@@ -1826,6 +2003,8 @@ class SonosController:
 
     # ---- TTS ----------------------------------------------------------------
 
+    @saves
+    @names_speaker
     def say(
         self,
         speakers: list[str],
@@ -1866,7 +2045,7 @@ class SonosController:
                 "say(['all'], ...) alone for a whole-house announcement."
             )
         self._line.check_room()
-        path = synthesize(text, self.cache_dir, lang=lang)
+        path = self._synthesize(text, lang=lang)
         url = self.audio.url_for(path.name)
 
         targets = None
@@ -2026,10 +2205,10 @@ class SonosController:
             # Exactly `final_members`: pulled-in non-targets (detach=False
             # merges) get it because they're playing; stopped bystanders
             # never do.
-            for uid in ctx.plan.final_members:
-                m = ctx.speakers_by_uid.get(uid)
-                if m is not None:
-                    self._announce_volume(speech, m)
+            members = [ctx.speakers_by_uid.get(u) for u in ctx.plan.final_members]
+            members = [m for m in members if m is not None]
+            self._announce_volumes(speech, members)
+            self._set_volumes(speech, members)
         group = self._execute_plan(ctx, request)
         speech.result.update(
             coordinator=group.coordinator,
@@ -2045,10 +2224,11 @@ class SonosController:
     def _speak_everywhere(
         self, speech: _Speech, request: _Request, speakers: list[SoCo], coord: SoCo
     ) -> None:
+        if speech.volume is not None:
+            self._announce_volumes(speech, speakers)
         self._ungroup_everyone(speakers, request.check)
         if speech.volume is not None:
-            for s in speakers:
-                self._announce_volume(speech, s)
+            self._set_volumes(speech, speakers)
         request.check()
         try:
             self._form_party(coord, speakers, request.check)
@@ -2063,28 +2243,38 @@ class SonosController:
             self._ungroup_everyone(speakers)  # undo what this grouped
             raise
 
-    @staticmethod
-    def _announce_volume(speech: _Speech, speaker: SoCo) -> None:
-        current = speaker.volume
-        earlier = speech.before.get(speaker.uid)
-        if earlier and current == earlier[2]:
-            current = earlier[1]  # still the last announcement's
-        speech.before[speaker.uid] = (speaker, current, speech.volume)
-        speaker.volume = speech.volume
+    def _announce_volumes(self, speech: _Speech, speakers: list[SoCo]) -> None:
+        """Read every volume and note it, then set them: the request to save
+        the note comes before the first command."""
+        for speaker in speakers:
+            current = speaker.volume
+            owed = self.playlists.volumes.get(speaker.uid)
+            earlier = speech.before.get(speaker.uid)
+            if earlier is None and owed:
+                earlier = (speaker, owed["original"], owed["announced"])
+            if earlier and current == earlier[2]:
+                current = earlier[1]  # still the last announcement's
+            speech.before[speaker.uid] = (speaker, current, speech.volume)
+            self.playlists.volumes.note(
+                speaker.uid,
+                name=speaker.player_name,
+                original=current,
+                announced=speech.volume,
+                speech=speech.url,
+                speaker=speaker,
+            )
 
-    @staticmethod
-    def _restore_volume(speech: _Speech, uids) -> None:
+    def _set_volumes(self, speech: _Speech, speakers: list[SoCo]) -> None:
+        for speaker in speakers:
+            speaker.volume = speech.volume
+
+    def _restore_volume(self, speech: _Speech, uids) -> None:
         """Back to the volume from before the speech, unless someone has
-        changed it since."""
+        changed it since. One that cannot be reached stays noted."""
         for uid in uids:
-            if uid not in speech.before:
-                continue
-            speaker, volume, announced = speech.before.pop(uid)
-            try:
-                if speaker.volume == announced:
-                    speaker.volume = volume
-            except Exception as e:
-                log.warning("could not restore a volume: %s", e)
+            if uid in speech.before:
+                speaker = speech.before.pop(uid)[0]
+                self.playlists.restore_volume(uid, speaker)
 
     def _ungroup_everyone(
         self, speakers: list[SoCo], check: Callable[[], None] = lambda: None
@@ -2131,7 +2321,10 @@ class SonosController:
             speaker = speakers.get(uid)
             if speaker is None:
                 continue
-            queue = self._queue_position(speaker, ("PLAYING", "PAUSED_PLAYBACK"))
+            try:
+                queue = self._queue_position(speaker, ("PLAYING", "PAUSED_PLAYBACK"))
+            except Exception:
+                continue  # unreachable: the speech itself will say so
             if queue is None:
                 continue
             position_in_queue, state = queue
@@ -2161,16 +2354,24 @@ class SonosController:
     def _note_position(self, activity: Activity) -> _Underneath | None:
         """What it takes to put `activity` back, or None if its coordinator is
         on something else (someone took over outside the service)."""
-        if activity.displaced:  # lost to earlier speech already
+        # Lost to earlier speech already, or for recovery to judge.
+        if activity.displaced or activity.recovering:
             return _Underneath(activity)
         speaker = activity.speaker
         try:
             if _coordinator_of(speaker).uid != speaker.uid:
                 return None
-            state = speaker.get_current_transport_info().get("current_transport_state")
+            # The track first, so that a playing state vouches for its position.
             track = speaker.get_current_track_info()
+            state = speaker.get_current_transport_info().get("current_transport_state")
             on = current_uri(speaker)
-        except Exception:
+            queue = None
+            if activity.kind == "queue":
+                queue = self._queue_position(speaker, (state,))
+        except Exception as e:
+            if unreachable(e):
+                self.playlists.recover(activity)
+                raise
             return None
         uri, position = track.get("uri") or "", track.get("position")
         audible = state in _AUDIBLE
@@ -2185,7 +2386,6 @@ class SonosController:
                 return None
             found = _Underneath(activity, "stream" if audible or starting else None, on)
         elif activity.kind == "queue":
-            queue = self._queue_position(speaker, (state,))
             if on != f"x-rincon-queue:{speaker.uid}#0":
                 return None
             found = _Underneath(activity, None, on)
@@ -2202,11 +2402,15 @@ class SonosController:
             if not matches and state != "STOPPED":
                 return None
             found = _Underneath(activity, None, uri if matches else "")
+            if matches:  # for recovery, should the music not come back
+                duration = clock_seconds(track.get("duration"))
+                data.seen = (clock_seconds(position), duration)
+                data.alive_at = self.playlists.wall()
             if matches and audible:
                 title = item.title or data.playlist_name
                 found.action, found.args = "worker", (item.url, title, position)
             if matches and paused:
-                activity.resume_at = position
+                data.resume = (item, position)
         elif activity.kind == "clip":
             matches = unquote(uri) == unquote(data["url"])
             if not matches and state != "STOPPED":
@@ -2236,10 +2440,13 @@ class SonosController:
             if current_uri(speaker) != f"x-rincon-queue:{speaker.uid}#0":
                 return None
             size = speaker.queue_size
-            state = speaker.get_current_transport_info().get("current_transport_state")
+            # The track first, as in `_note_position`.
             track = speaker.get_current_track_info()
+            state = speaker.get_current_transport_info().get("current_transport_state")
             number = int(track.get("playlist_position", "0"))
-        except Exception:
+        except Exception as e:
+            if unreachable(e):
+                raise
             return None
         if size <= 0 or number <= 0 or state not in states:
             return None
@@ -2264,23 +2471,65 @@ class SonosController:
             for music in speech.under:
                 handed = False
                 try:
+                    if music.activity.recovering:
+                        if returning:  # recovery brings the music back
+                            self._restore_volume(speech, music.activity.members)
+                        continue
                     if returning and not music.activity.ended:
                         handed = self._hand_on(speech, activity, music)
                     if not handed and not music.activity.ended:
                         self._put_back(speech, activity, music, returning, streams)
                 except Exception as e:
                     log.warning("could not give the music back: %s", e)
-                    self.activities.end(music.activity)
+                    if unreachable(e):
+                        self._lose(speech, music)
+                    else:
+                        self.activities.end(music.activity)
                 finally:
                     # Last, so a worker cannot act in between.
                     if not handed:
                         self.activities.release(music.activity, music.hold)
             speech.under = []
+            for uid in speech.before:  # left at the speech's level on purpose
+                self.playlists.volumes.drop(uid)
             if activity is not None:
                 self.activities.end(activity)
         # A stream takes seconds to start: outside the lock, a command at a time.
         for request in streams:
             self._restart_stream(request)
+
+    def _lose(self, speech: _Speech, music: _Underneath) -> None:
+        """The music cannot be given back because its speaker cannot be
+        reached: hand it to recovery, with the command that puts it back."""
+        activity = music.activity
+        for uid in activity.members:
+            speech.before.pop(uid, None)  # stays noted, for recovery
+        # Paused music gets one too, for a `resume` meanwhile.
+        action = music.action or (activity.displaced and activity.kind)
+        data = activity.data
+        if action == "queue" and data.get("position_in_queue"):
+            position = data["position_in_queue"]
+            activity.step = lambda: play_queue_at(activity.speaker, *position)
+        elif action == "clip":
+            position = music.args[2] if music.args else activity.resume_at
+            activity.resume_at = position
+            activity.step = lambda: play_at(
+                activity.speaker, data["url"], data["title"], position
+            )
+        elif action == "stream":
+            activity.step = lambda: self._restart_stream(self._stream_request(activity))
+        self.playlists.recover(activity)
+
+    def _stream_request(self, activity: Activity) -> _Request:
+        """For starting a held or recovered stream again. Numbered now, so that
+        a `pause` or `stop` sent from here on wins."""
+        return _Request(
+            self.activities,
+            self.activities.next_seq(),
+            set(activity.members),
+            activity=activity,
+            interruptions=activity.interruptions,
+        )
 
     def _hand_on(
         self, speech: _Speech, announcement: Activity | None, music: _Underneath
@@ -2369,18 +2618,9 @@ class SonosController:
         elif music.action == "queue":
             play_queue_at(speaker, *music.args)
         elif music.action == "stream":
-            # Numbered now, so that a `pause` or `stop` sent while earlier
-            # streams restart wins. `resume` must load it again until then.
+            # `resume` must load it again until it has restarted.
             activity.displaced = True
-            streams.append(
-                _Request(
-                    self.activities,
-                    self.activities.next_seq(),
-                    set(activity.members),
-                    activity=activity,
-                    interruptions=activity.interruptions,
-                )
-            )
+            streams.append(self._stream_request(activity))
         elif music.action == "finished":
             self._finish_clip(activity, held=True)
 
@@ -2393,7 +2633,11 @@ class SonosController:
             pass
         except Exception as e:
             log.warning("could not restart the stream: %s", e)
-            self.activities.end(activity)
+            if not unreachable(e):
+                self.activities.end(activity)
+                return
+            activity.step = lambda: self._restart_stream(self._stream_request(activity))
+            self.playlists.recover(activity)
 
     # ---- clips --------------------------------------------------------------
 
@@ -2448,8 +2692,13 @@ class SonosController:
         if queue and not activity.no_return:
             try:
                 play_queue_at(activity.speaker, *queue)
-            except Exception:
-                pass  # best-effort: swallow resume failures
+            except Exception as e:
+                if unreachable(e):  # still owed: recovery sends it
+                    activity.data["queue"] = queue
+                    activity.step = lambda: self._finish_clip(activity, held=held)
+                    activity.step.returns = True  # the queue return itself
+                    self.playlists.recover(activity)
+                    return
         if held or activity.state != PAUSED:
             self.activities.end(activity)
 
@@ -2463,7 +2712,14 @@ class SonosController:
         deadline = time.monotonic() + timeout
         cancelled.wait(0.4)  # let playback actually start
         while time.monotonic() < deadline and not cancelled.is_set():
-            state = speaker.get_current_transport_info().get("current_transport_state")
+            try:
+                state = speaker.get_current_transport_info().get(
+                    "current_transport_state"
+                )
+            except Exception as e:
+                if not unreachable(e):
+                    raise
+                state = None  # out of reach is not the end of the speech
             if state in ("STOPPED", "PAUSED_PLAYBACK"):
                 return
             cancelled.wait(0.25)

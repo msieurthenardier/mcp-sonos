@@ -23,6 +23,8 @@ from typing import ClassVar
 
 from piper import PiperVoice, SynthesisConfig
 
+from ._speech import use
+
 
 log = logging.getLogger("mcp_sonos.tts")
 
@@ -203,6 +205,8 @@ def synthesize(
     # `lang` kept for API parity with the old gTTS-based synthesize.
     # Ignored — voice selection happens via the `voice` argument.
     lang: str | None = None,
+    # Make a saved file again under its old name, whatever voice made it.
+    name: str | None = None,
 ) -> Path:
     """Synthesize `text` to a WAV in `cache_dir`. Returns the path.
 
@@ -212,17 +216,17 @@ def synthesize(
     """
     voice_name = (voice or os.environ.get("PIPER_VOICE") or DEFAULT_VOICE).strip()
     cache_dir.mkdir(parents=True, exist_ok=True)
-    out = cache_dir / _cache_key(text, voice_name, length_scale)
-    if out.exists() and out.stat().st_size > 0:
+    out = cache_dir / (name or _cache_key(text, voice_name, length_scale))
+    if use(out):
         return out
 
     pv = _VoiceCache.get(voice_name)
     syn_config = SynthesisConfig(length_scale=length_scale)
     # A temporary file of its own: the same text may be being synthesized by
     # another call right now.
-    fd, name = tempfile.mkstemp(dir=cache_dir, prefix=out.stem, suffix=".wav.part")
+    fd, part = tempfile.mkstemp(dir=cache_dir, prefix=out.stem, suffix=".wav.part")
     os.close(fd)
-    tmp = Path(name)
+    tmp = Path(part)
     try:
         with wave.open(str(tmp), "wb") as wav:
             pv.synthesize_wav(text, wav, syn_config=syn_config)

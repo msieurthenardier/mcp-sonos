@@ -37,4 +37,4 @@ speech to song.
 
 ## Out of Scope
 - Tag accuracy per format and hostile files (unit tests).
-- Playlists surviving restarts (Mission 05 Flight 3).
+- Playlists surviving restarts (`restart-recovery`).
