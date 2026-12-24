@@ -11,8 +11,9 @@ Nothing else is reachable and nothing is listed. The registry lock is shared
 by tool threads and request threads.
 
 Lifecycle is owned by SonosController: started once on first use,
-stopped at process exit. Pinned to a port in PORT_RANGE so the
-Windows Firewall rule (TCP 8000-8999) actually covers it.
+stopped at process exit. The port is in PORT_RANGE. The firewall must allow
+the one in use: `AUDIO_PORT`, or else the first free port from 8000 (see
+README "WSL2 specifics").
 """
 
 from __future__ import annotations
@@ -54,11 +55,9 @@ def _validate_port(p: int) -> int:
     if not (PORT_RANGE[0] <= p <= PORT_RANGE[1]):
         raise ValueError(
             f"AUDIO_PORT={p} is outside the {PORT_RANGE[0]}-{PORT_RANGE[1]} "
-            f"range. The default Windows Firewall / iptables rule scopes "
-            f"inbound traffic to this range; out-of-range ports will be "
-            f"silently dropped by the firewall, with speakers transitioning "
-            f"then stopping. Set AUDIO_PORT within {PORT_RANGE[0]}-{PORT_RANGE[1]} "
-            f"or update the firewall rule."
+            f"range. Set AUDIO_PORT within {PORT_RANGE[0]}-{PORT_RANGE[1]}, "
+            f"to a port your firewall allows; otherwise speakers go to "
+            f"transitioning and then stop."
         )
     return p
 
