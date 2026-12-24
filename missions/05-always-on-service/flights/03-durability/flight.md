@@ -1,6 +1,6 @@
 # Flight: Durability
 
-**Status**: landed
+**Status**: completed
 **Mission**: [Always-On Sonos Service](../../mission.md)
 
 ## Contributing to Criteria
