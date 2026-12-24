@@ -1,4 +1,4 @@
-"""In-memory named playlists with continuous background playback.
+"""Named playlists with continuous background playback.
 
 Each playlist is a named list of `PlaylistItem`s. Calling `play()` spawns
 a worker thread keyed by the originally-named *speaker's UID* (not the

@@ -484,7 +484,8 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
                 f"played in this position (max {MAX_VOICE_TEXT_CHARS} chars; keep "
                 "it short). Give exactly one of `url`, `text`, `file`, or "
                 "`album`. A playlist with any voice or library item plays on "
-                "the worker engine (stops if the MCP process exits)."
+                "the worker engine (the service drives it; it is picked up "
+                "again after a short restart)."
             )),
         ] = None,
         title: Annotated[str | None, Field(description="Optional display title for the Sonos UI and `now_playing`. Voice items default to 'DJ: <first 40 chars>', songs to their title tag. Not allowed with `album`.")] = None,

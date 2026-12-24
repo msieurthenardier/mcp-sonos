@@ -23,7 +23,7 @@ uv pip install --python .venv/bin/python --no-deps -e .
 
 # Run the MCP server from source (plain HTTP on 127.0.0.1:9100/mcp; a token
 # file is required; .env is not read)
-MCP_TOKEN_FILE=secrets/token .venv/bin/python -m mcp_sonos.server
+AUDIO_PORT=8766 MCP_TOKEN_FILE=secrets/token .venv/bin/python -m mcp_sonos.server
 
 # Run the service (needs HOST_IP in .env and secrets/token; see README)
 docker compose up -d --build
@@ -45,6 +45,9 @@ uv pip compile pyproject.toml requirements-build.in --extra dev --universal --py
 # Sonos household on the LAN. Discovery is zero-config (seeds -> bounded
 # scan -> SSDP), so no env var is required; set SONOS_IPS=ip1,ip2,... first
 # if this host's default scan/SSDP can't reach the household.
+# Pin the audio port: the firewall rule may not allow the unpinned choice
+# (first free from 8000). 8766 is also the test stack's: one at a time.
+export AUDIO_PORT=8766
 .venv/bin/python smoke_test.py            # basic tools: say, list, etc.
 .venv/bin/python playlist_smoke.py        # playlists: natural end, skip, stop
 .venv/bin/python playlist_smoke.py dj     # DJ voice segments only (SMOKE_SPEAKER, optional SMOKE_VOLUME)
@@ -430,9 +433,9 @@ crash `int()`/`float()` parsing at import. Mount folders, not single files.
 
 **`mcp_sonos/audio_host.py`** — persistent threaded HTTP server. Sonos
 plays HTTP URIs, not local paths, so we host audio on a port in
-8000-8999. The port range is pinned because the Windows Firewall rule
-guarding inbound traffic into WSL2 covers exactly that range — don't widen
-without updating the rule. Two URL kinds share one response path (single
+8000-8999 (`PORT_RANGE`; don't widen it). The Windows Firewall rule guarding
+inbound traffic into WSL2 should open only the ports in use (README "WSL2
+specifics"), so a run from source or a smoke script needs `AUDIO_PORT=8766`. Two URL kinds share one response path (single
 `Range` requests, `HEAD`, explicit content types, 60 s socket timeout,
 HTTP/1.0, silent disconnects): `/<name>` is the speech folder (each request counts as use), and
 `/m/<random id>.<ext>` is a file registered with `AudioHost.register(path)`,
@@ -541,8 +544,9 @@ failures in a row, counting from the first answer.
 - **Worker thread** (`engine: "worker"`) — used when any URL matches
   the MCP audio server's `host_ip:audio_port`, or when `host_ip`/
   `audio_port` are not set (conservative fallback). An in-process
-  background thread drives `play_uri` for each track. Playback stops
-  when the MCP process exits.
+  background thread drives `play_uri` for each track, so the playlist
+  advances only while the process runs. With a state folder, `server.main()`
+  picks it up again after a restart (see "Saved playback").
 
 Routing rule: `any_mcp_hosted(urls, host_ip, audio_port)` returns
 `True` → worker engine; all-external (or coordinates unknown) →
@@ -568,8 +572,9 @@ voice item is synthesized at add time (outside `self._lock`, via the
 injected `synthesize_voice`, the same Piper -> TTS cache -> audio-host-URL
 pipeline `say` uses) and stores the hosted URL, so routing needs no
 special case: a playlist with any voice item hits `any_mcp_hosted` and
-runs on the **worker engine** (stops if the process exits; a native-queue
-playlist never picks up a later voice append). `MAX_VOICE_TEXT_CHARS`
+runs on the **worker engine** (advances only while the process runs, see
+"Saved playback"; a native-queue playlist never picks up a later voice
+append). `MAX_VOICE_TEXT_CHARS`
 (1000) is a hard error, never truncation. Default voice title is
 `"DJ: " + text[:40]`. `add_many` validates every item before synthesizing
 any, so a bad item leaves the playlist unchanged. `PlaylistItem` is a
@@ -737,9 +742,9 @@ Worker signals: `stop_event`, `skip_event`, `back_event`, `resume_event` are
 `threading.Event`s; the session's activity is checked alongside them. Worker polls them at 4 Hz inside its inner wait
 loop. External takeover (a different URI playing) is detected by
 comparing `current_track_info().uri` to the item URL — when they
-diverge during a `PLAYING` state, the worker exits cleanly. This is
-the worker notices someone outside the service taking over; our own calls end
-its activity instead.
+diverge during a `PLAYING` state, the worker exits cleanly. This is how the
+worker notices someone outside the service taking over; our own calls end its
+activity instead.
 
 **`mcp_sonos/tts.py`** — Piper voice loaded lazily, cached
 process-wide. Voice ONNX files (~60 MB) auto-download to
@@ -776,9 +781,9 @@ re-synthesize.
   discovery uses seeds or the `HOST_IP`-derived scan. Requests arrive from
   the Docker gateway, so source addresses identify nothing.
 - **WSL2 needs both mirrored networking AND a Windows Firewall
-  inbound rule** (TCP 8000-8999 from your LAN CIDR). See README's
-  "WSL2 specifics" section for the exact PowerShell. Without the
-  rule, speakers will go `TRANSITIONING → STOPPED` with zero HTTP
+  inbound rule** (TCP 8443 and 8765 from your LAN CIDR; 8766 too for
+  development). See README's "WSL2 specifics" section for the exact
+  PowerShell. Without the rule, speakers will go `TRANSITIONING → STOPPED` with zero HTTP
   hits on the audio server — silent failure.
 - **Sonos transport commands only work on the coordinator.** SoCo
   raises `SoCoSlaveException` if you call `play_uri` on a follower.

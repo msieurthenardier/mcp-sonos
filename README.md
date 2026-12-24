@@ -313,6 +313,7 @@ uv venv --python 3.12 && source .venv/bin/activate
 uv pip sync requirements-dev.lock       # the image's versions, plus test tools
 uv pip install --no-deps -e .
 mkdir -p secrets && test -e secrets/token || (umask 077; openssl rand -hex 32 > secrets/token)
+export AUDIO_PORT=8766                  # a port your firewall allows
 MCP_TOKEN_FILE=secrets/token mcp-sonos
 ```
 
@@ -356,8 +357,9 @@ docker compose -p mcp-sonos-test --env-file .env.test down
 - Give `-p mcp-sonos-test` and `--env-file .env.test` on every command. Without
   `-p`, Compose acts on the live stack.
 - `.env.test` replaces `.env`. Set `SERVICE_HTTPS_PORT` and
-  `SERVICE_AUDIO_PORT` (8444 and 8766 are inside the 8000-8999 firewall rule),
-  and `SONOS_IPS`, so that the test stack does not scan the subnet.
+  `SERVICE_AUDIO_PORT`, and `SONOS_IPS`, so that the test stack does not scan
+  the subnet. The firewall must let the speakers reach 8766, and needs 8444
+  only for another device ([WSL2 specifics](#wsl2-specifics)).
 - Clients trust `certs/test-root.crt`, not the live `certs/root.crt`.
 - The two stacks do not know about each other. Keep the live one idle on the
   speakers you test with.
@@ -438,7 +440,7 @@ With Docker Compose, set these in `.env` next to `compose.yaml`; only
 | `SONOS_IPS` | _(empty — zero-config discovery)_ | Comma-separated **seed** IPs, tried in order. The first one that answers is expanded to the whole visible household (not restricted to just the listed IPs) — this is a way *in* on networks where the default bounded scan or SSDP can't reach the speakers, not an exhaustive allow-list. Unlisted household members are no longer hidden. Set it for deterministic startup, or when neither the scan nor SSDP works from this host (isolated guest VLANs, some Docker/VPN setups). Get the IPs from your router or the Sonos app. |
 | `SONOS_SCAN_NETWORKS` | _(derived from `HOST_IP`'s network, clamped to /24)_ | Comma-separated CIDRs (each `/16` or narrower) that override the default bounded subnet scan (stage 2 of discovery, used when no seed answers). Set this when the default derivation picks the wrong network, or to point the scan at a different subnet than this host's own. |
 | `HOST_IP` | _(required by Compose; auto-detected from source)_ | LAN IP the audio HTTP server should advertise to speakers. Also bounds the default `SONOS_SCAN_NETWORKS` derivation (discovery stage 2). Override when auto-detection picks the wrong interface — common when the host has multiple interfaces (Docker, VPN, WSL2 in NAT mode). Must be an IP **the speakers can reach**. |
-| `AUDIO_PORT` | _(first free TCP port in 8000-8999)_ | Pin the audio server to a specific port. Useful when your firewall rule allows only one port instead of a range, or for stable logs. |
+| `AUDIO_PORT` | _(first free TCP port in 8000-8999)_ | Pin the audio server to a specific port in 8000-8999. Needed when your firewall rule allows only certain ports, as the [WSL2 rule](#wsl2-specifics) does (use 8766 from source); also gives stable logs. |
 | `AUDIO_MEDIA_ROOT` | _(unset — no library, `play_file` disabled)_ | From source: the music folders, one path or several separated by `:` (`;` on Windows). Compose sets it from `MEDIA_DIR*`. The library and `play_file` read only inside these folders: paths are resolved (symlinks followed) before the check, and only `.mp3`/`.wav`/`.flac`/`.m4a`/`.ogg` are accepted. See [Networking / topology limitations](#networking--topology-limitations) for what the audio host exposes. |
 | `PLAY_URL_RESUME_TIMEOUT_SECONDS` | `3600` | How long the background watcher waits for a `play_url`/`play_file` clip to end before it gives up returning to the native Sonos queue the clip interrupted. No call waits for this. |
 | `PIPER_VOICE` | `en_US-lessac-medium` | Any [Piper voice](https://huggingface.co/rhasspy/piper-voices). Format: `<lang>-<speaker>-<quality>`. Higher quality voices are larger; "medium" is a good balance (~60 MB). |
@@ -469,8 +471,9 @@ as the speakers, with (in addition to inbound TCP 8443 from your MCP clients):
 1. The bounded subnet scan or SSDP multicast reachable (or speakers listed via `SONOS_IPS` as seeds).
 2. **Inbound TCP** from each speaker to the host's audio server. Speakers
    pull audio over HTTP, so the OS firewall, host firewall, and any router
-   ACLs between them and the host all need to allow the audio port range
-   (8765 with Compose; from source, default 8000-8999; scope to your LAN CIDR).
+   ACLs between them and the host all need to allow the audio port
+   (8765 with Compose; from source, `AUDIO_PORT`, or else the first free port
+   in 8000-8999; scope to your LAN CIDR).
    On a native Linux Docker host, published ports bypass `ufw`, so host
    firewall rules may not limit the unauthenticated audio port to your LAN.
 3. Speakers reachable on **TCP 1400** outbound from the host (SoCo's UPnP
@@ -494,18 +497,32 @@ network interfaces and gets a real LAN IP.
 
 **2. Windows Firewall (inbound).** Even with mirrored mode, Windows
 blocks inbound connections to services bound in WSL or published by Docker.
-Open the range, which covers both the audio port (8765) and HTTPS (8443),
-from an elevated PowerShell:
+Open HTTPS (8443) and the audio port (8765), from an elevated PowerShell:
 
 ```powershell
 New-NetFirewallRule -DisplayName 'WSL-Sonos-Audio' `
   -Direction Inbound -Action Allow -Protocol TCP `
-  -LocalPort 8000-8999 -RemoteAddress 192.168.1.0/24 `
+  -LocalPort 8443,8765 -RemoteAddress 192.168.1.0/24 `
   -Profile Private,Domain,Public
 ```
 
 Replace `192.168.1.0/24` with your actual LAN CIDR. To remove later:
 `Remove-NetFirewallRule -DisplayName 'WSL-Sonos-Audio'`.
+
+To narrow a rule that already opens a wider range:
+
+```powershell
+Set-NetFirewallRule -DisplayName 'WSL-Sonos-Audio' -LocalPort 8443,8765
+```
+
+For development, list these ports too:
+
+- **8766**: the audio port of a [test stack](#running-a-test-stack), and of
+  smoke scripts or a server run from source. Pin those with
+  `AUDIO_PORT=8766`, and use one at a time. Unpinned, they take the first free
+  port from 8000, which this rule blocks: playback then fails and no request
+  reaches the audio host.
+- **8444**: only to call the test stack from another device.
 
 ## Limitations
 
@@ -691,10 +708,12 @@ Read these before you wire the server into an agent — they save real time.
     (served by this process's audio HTTP server, which includes every
     library song) or the server's
     host/port isn't yet known. An in-process background thread drives
-    `play_uri` for each track. Playback stops when the server
-    stops. **Voice items** (`text` instead of `url`, see
-    `playlist_add`) are synthesized at add time to an MCP-hosted WAV,
-    so any playlist containing one always uses the worker engine. Items
+    `play_uri` for each track, so the playlist advances only while the
+    server runs. After a restart it is picked up again if state is saved
+    ([What survives a restart](#what-survives-a-restart)). **Voice items**
+    (`text` instead of `url`, see `playlist_add`) are synthesized at add time
+    to an MCP-hosted WAV, so any playlist containing one always uses the
+    worker engine. Items
     appended while a worker playlist is still playing are played; once
     the playlist has finished, call `playlist_play` again.
 - **The Sonos app shows an empty queue for native-queue items.** Items
@@ -893,9 +912,10 @@ no Sonos cloud involved.
     Play it unshuffled — `shuffle=true` scatters voice items away from the
     songs they introduce. Keep segments short (a sentence or two; the cap is
     1000 characters), and use `say` instead for long announcements. A
-    playlist with voice items runs on the worker engine and stops if the
-    server restarts. `playlist_previous` follows play order, so from the
-    song after a voice item it replays the voice item.
+    playlist with voice items runs on the worker engine and, like any worker
+    playlist, is picked up again after a short server restart.
+    `playlist_previous` follows play order, so from the song after a voice
+    item it replays the voice item.
 
 14. **The user's own music.** Look in the library before asking for a URL.
     Search with `library_albums` or `library_songs`; page with `offset` when
@@ -967,12 +987,23 @@ suggest the user power-cycle it or check the Sonos app.
 mcp_sonos/
 ├── server.py       # FastMCP — tool registration, HTTP transport, /healthz
 ├── _startup.py     # Access token check, bearer verifier, bind address
+├── _health.py      # Health check and the watchdog that ends a stuck process
 ├── controller.py   # All business logic; MCP-agnostic, unit-testable
+├── _activity.py    # What plays on each speaker; the newest request wins
+├── _coordination.py # Control and topology locks, coordinator helpers
+├── _line.py        # The line announcements wait in
+├── _reach.py       # What counts as an unreachable speaker
+├── targeting.py    # Pure target-set grouping planner
 ├── speakers.py     # Discovery (seeds -> learned seeds -> bounded scan -> SSDP) + name resolution
 ├── audio_host.py   # Threaded HTTP server for speech and registered songs
 ├── library.py      # Music folders, containment, index, albums, search
 ├── _tags.py        # Tag and duration reader (standard library only)
 ├── playlists.py    # Named playlists + two-engine playback (native queue / worker)
+├── _store.py       # Saved state (JSON files) and the song URL secret
+├── _resume.py      # Saved playback: speech volumes and stand-in speakers
+├── _speech.py      # Speech folder size limit and deletion
+├── _urls.py        # HTTP(S) URL validation
+├── _extract.py     # Audio links from a web page
 └── tts.py          # Piper voice loading + content-hash cache
 ```
 
