@@ -19,6 +19,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
+import requests
+
 from mcp_sonos._coordination import serialized
 
 
@@ -137,9 +139,24 @@ class SoCoFake:
     # Test hook: `on_command(speaker, name)`, called before each command acts.
     on_command: "Callable | None" = field(default=None, repr=False, compare=False)
 
+    # Off the network: every read and command raises, as a timeout would.
+    dropped: bool = False
+    # Commands that work, once, but whose answer is lost.
+    lose_answer: set = field(default_factory=set)
+
+    def _reach(self) -> None:
+        if self.dropped:
+            raise requests.ConnectionError(f"no route to {self.ip_address}")
+
+    def _answer(self, name: str) -> None:
+        if name in self.lose_answer:
+            self.lose_answer.discard(name)
+            raise requests.ReadTimeout(f"no answer to {name}")
+
     def _command(self, name: str) -> None:
         if self.on_command is not None:
             self.on_command(self, name)
+        self._reach()
         if self.lock_held is not None and not self.lock_held():
             self.unlocked_commands.append(name)
 
@@ -156,6 +173,7 @@ class SoCoFake:
     def GetMediaInfo(self, args) -> dict:
         """Hardware facts: a follower is on `x-rincon:<coordinator>`, a
         speaker on its own queue on `x-rincon-queue:<own UID>#0`."""
+        self._reach()
         if self.household is not None and not self.household.is_coordinator(self.uid):
             return {"CurrentURI": f"x-rincon:{self.household.coordinator_of[self.uid]}"}
         if self._current_uri is None:
@@ -164,9 +182,11 @@ class SoCoFake:
         return {"CurrentURI": self._current_uri}
 
     def get_current_transport_info(self) -> dict:
+        self._reach()
         return dict(self._transport)
 
     def get_current_track_info(self) -> dict:
+        self._reach()
         return dict(self._track)
 
     def _check_coordinator_only(self, name: str) -> None:
@@ -204,16 +224,19 @@ class SoCoFake:
         self._track = {**self._track, "uri": uri, "title": title or ""}
         self._current_uri = uri
         self._transport = {"current_transport_state": "PLAYING"}
+        self._answer("play_uri")
 
     def play(self) -> None:
         self._command("play")
         self._check_coordinator_only("play")
         self._transport = {"current_transport_state": "PLAYING"}
+        self._answer("play")
 
     def pause(self) -> None:
         self._command("pause")
         self._check_coordinator_only("pause")
         self._transport = {"current_transport_state": "PAUSED_PLAYBACK"}
+        self._answer("pause")
 
     def stop(self) -> None:
         self._command("stop")
@@ -222,6 +245,7 @@ class SoCoFake:
         self._transport = {"current_transport_state": "STOPPED"}
         if self.household is not None:
             self.household.do_stop(self.uid)
+        self._answer("stop")
 
     def next(self) -> None:
         self._command("next")
@@ -233,10 +257,12 @@ class SoCoFake:
 
     @property
     def volume(self) -> int:
+        self._reach()
         return self._volume
 
     @volume.setter
     def volume(self, v: int) -> None:
+        self._reach()
         self._volume = int(v)
 
     @property
@@ -246,6 +272,7 @@ class SoCoFake:
         which is where the opt-in lag-mode caching model lives. Unattached,
         or attached with lag mode off: just the plain flag, same as every
         fake before this leg."""
+        self._reach()
         self.zone_group_state.poll(self)
         if self.household is not None and self.household.lag_enabled:
             return self.household.cached_is_coordinator(self.uid)
@@ -264,6 +291,7 @@ class SoCoFake:
         `FakeHousehold.cached_coordinator_of`'s docstring). Unattached, or
         attached with lag mode off: the plain ground-truth attribute, same
         as every fake before this leg."""
+        self._reach()
         self.zone_group_state.poll(self)
         if self.household is not None and self.household.lag_enabled:
             coord_uid = self.household.cached_coordinator_of(self.uid)
@@ -281,6 +309,7 @@ class SoCoFake:
 
     @property
     def mute(self) -> bool:
+        self._reach()
         return self._mute
 
     @mute.setter
@@ -372,6 +401,7 @@ class SoCoFake:
 
     @property
     def queue_size(self) -> int:
+        self._reach()
         return len(self._queue)
 
     @property

@@ -10,7 +10,9 @@ that can only ever pass by mistake, never fail by one.
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from soco import config as soco_config
@@ -133,7 +135,12 @@ def ctl(monkeypatch, tmp_path):
     monkeypatch.setattr(
         SonosController, "_wait_until_stopped", staticmethod(lambda *a, **kw: None)
     )
-    monkeypatch.setattr(controller_mod.time, "sleep", lambda *_: None)
+    # The controller's waits only: a worker that cannot sleep spins.
+    monkeypatch.setattr(
+        controller_mod,
+        "time",
+        SimpleNamespace(sleep=lambda *_: None, monotonic=time.monotonic),
+    )
     monkeypatch.setattr(playlists_mod, "POLL_INTERVAL", 0.01)
     monkeypatch.setattr(controller_mod, "CLIP_POLL_SECONDS", 0.001)
     controller = SonosController(cache_dir=tmp_path)
@@ -160,6 +167,8 @@ def voice_playlist(ctl, name="pl", count=2):
     """A worker-engine playlist (its URLs are the audio host's)."""
     base = f"http://{ctl._host_ip}:{ctl.audio.port}"
     urls = [f"{base}/{name}{i}.wav" for i in range(count)]
+    for i in range(count):
+        (ctl.cache_dir / f"{name}{i}.wav").write_bytes(b"RIFF")  # an unknown URL is refused
     ctl.playlists.replace(name, [{"url": url} for url in urls])
     return urls
 
@@ -263,12 +272,6 @@ def test_discovery_synthesis_and_waits_happen_without_the_lock(monkeypatch, hous
 
     first, _ = voice_playlist(ctl)
     started = playing(house.kitchen, first)
-
-    def resolve_expired(name):
-        ctl._speakers_ts = 0.0  # the worker's own lookup discovers too
-        return ctl._resolve_coordinator(name)
-
-    ctl.playlists._resolve_coordinator = resolve_expired
     expired(ctl.playlist_play, ["Kitchen"], "pl")
     wait_for(started)
 
@@ -279,7 +282,7 @@ def test_discovery_synthesis_and_waits_happen_without_the_lock(monkeypatch, hous
 
     for key, values in held.items():
         assert values and not any(values), f"{key} ran under the control lock: {values}"
-    assert len(held["discover"]) >= 9
+    assert len(held["discover"]) >= 8
 
 
 # ---------------------------------------------------------------------------
@@ -712,6 +715,7 @@ def test_running_worker_plays_replaced_contents(monkeypatch, house):
     playlist = ctl.playlists.get("pl")
     new = f"http://{ctl._host_ip}:{ctl.audio.port}/new.wav"
     on_new = playing(kitchen, new)
+    (ctl.cache_dir / "new.wav").write_bytes(b"RIFF")
     monkeypatch.setattr(controller_mod, "extract_audio_urls", lambda *a, **kw: [{"url": new, "title": "new"}])
 
     ctl.playlist_from_page("pl", "http://example.com/page")
@@ -723,4 +727,4 @@ def test_running_worker_plays_replaced_contents(monkeypatch, house):
 
 
 def test_soco_request_timeout_is_lowered():
-    assert soco_config.REQUEST_TIMEOUT == 10
+    assert soco_config.REQUEST_TIMEOUT == (3, 10)  # (connect, answer)

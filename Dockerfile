@@ -16,7 +16,7 @@ COPY mcp_sonos ./mcp_sonos
 RUN pip install --no-cache-dir --disable-pip-version-check --no-deps --no-build-isolation .
 
 # A new named volume copies this directory's ownership.
-RUN mkdir -p /data/voices && chown -R app /data
+RUN mkdir -p /data/voices /data/state /data/speech && chown -R app /data && chmod 700 /data/state
 
 USER app
 ENV PYTHONUNBUFFERED=1

@@ -626,8 +626,9 @@ def refuse_one_join(speaker):
         lambda h: h.ctl.say(["all"], "hello"),
         lambda h: h.ctl.partymode("Kitchen"),
         lambda h: h.ctl.play_url(["Kitchen", "Patio"], EXTERNAL),
+        lambda h: h.ctl.group("Kitchen", ["Patio"]),
     ],
-    ids=["say all", "partymode", "play_url"],
+    ids=["say all", "partymode", "play_url", "group"],
 )
 def test_a_refused_join_is_tried_again(house, call):
     refuse_one_join(house.patio)

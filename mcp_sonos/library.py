@@ -409,6 +409,24 @@ class MusicLibrary:
             raise LibraryError(f"unsupported extension {real.suffix!r}; allowed: mp3/wav/flac/m4a/ogg")
         return root, relative, real
 
+    def path_of(self, path: str) -> Path | None:
+        """The file a library path names, whether or not it is there now.
+
+        None if its folder is not configured or it leads outside that folder.
+        Same containment rule as `locate`; needs neither the file nor the index.
+        """
+        name, _, rest = path.partition("/")
+        root = next((r for r in self.roots if r.name == name), None)
+        if root is None or not rest:
+            return None
+        try:
+            real = (root.path / rest).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if not real.is_relative_to(root.path) or real.suffix.lower() not in AUDIO_EXTENSIONS:
+            return None
+        return real
+
     def _folder_names(self) -> list[str]:
         """The folders a listing shows: unused, empty mounts are left out."""
         with self._cond:

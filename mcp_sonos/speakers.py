@@ -45,6 +45,8 @@ import soco
 import soco.discovery
 from soco import SoCo
 
+from ._reach import NoSpeakersFound, unreachable
+
 
 # Sonos device control port. Used both as the seed reachability gate and
 # (historically) as the firmware reboot endpoint (see controller.py).
@@ -282,18 +284,6 @@ def _ssdp(timeout: int) -> list[SoCo]:
 # ---- diagnostics ------------------------------------------------------------
 
 
-class NoSpeakersFound(RuntimeError):
-    """Raised when configured seeds, learned seeds, the bounded scan, and
-    SSDP all find nothing.
-
-    Signals an environment/network failure (same taxonomy as
-    `lan_host_ip()`'s failure), not a bad name — see `SpeakerNotFound` for
-    that case. The message names every stage's outcome (including any
-    learned seeds that were tried) plus actionable hints; FastMCP forwards
-    it to the calling agent verbatim.
-    """
-
-
 def _diagnostic_message(trace: list[str]) -> str:
     lines = [
         "No Sonos speakers found (seeds, learned seeds, bounded scan, and "
@@ -424,7 +414,15 @@ def resolve_name(speakers: Iterable[SoCo], name: str) -> SoCo:
     """Case-insensitive name lookup. Raises SpeakerNotFound on miss."""
     speakers = list(speakers)
     needle = name.strip().casefold()
+    names = []
     for s in speakers:
-        if s.player_name.casefold() == needle:
+        try:  # a speaker that is off the network must not hide the others
+            found = s.player_name
+        except Exception as e:
+            if not unreachable(e):
+                raise
+            continue
+        if found.casefold() == needle:
             return s
-    raise SpeakerNotFound(name, [s.player_name for s in speakers])
+        names.append(found)
+    raise SpeakerNotFound(name, names)

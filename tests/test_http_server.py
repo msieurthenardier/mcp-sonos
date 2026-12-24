@@ -101,7 +101,15 @@ def test_main_runs_stateless_http_with_the_token(tmp_path, monkeypatch):
     monkeypatch.delenv("MCP_HOST", raising=False)
     monkeypatch.delenv("MCP_PORT", raising=False)
     calls = []
-    fake = SimpleNamespace(library=SimpleNamespace(start=lambda: calls.append("scan")))
+    fake = SimpleNamespace(
+        library=SimpleNamespace(start=lambda: calls.append("scan")),
+        playlists=SimpleNamespace(restore_speech=lambda: calls.append("speech")),
+        clean_speech_at_startup=lambda: calls.append("clean"),
+        resume_playback=lambda: calls.append("resume"),
+        health=None,
+    )
+    monkeypatch.setattr(server, "start_watchdog", lambda *a: calls.append(("watchdog", *a)))
+    monkeypatch.setattr(server, "health_provider", None)  # restored afterwards
     monkeypatch.setattr(server, "SonosController", lambda: fake)
     monkeypatch.setattr(server, "register_tools", lambda m, c: calls.append(c))
     monkeypatch.setattr(server.mcp, "run", lambda **kw: calls.append(kw))
@@ -110,6 +118,10 @@ def test_main_runs_stateless_http_with_the_token(tmp_path, monkeypatch):
     assert calls == [
         fake,
         "scan",
+        "clean",
+        "speech",
+        "resume",
+        ("watchdog", "127.0.0.1", 9100),
         {"transport": "http", "host": "127.0.0.1", "port": 9100, "stateless_http": True},
     ]
     assert asyncio.run(server.mcp.auth.verify_token(TOKEN)) is not None

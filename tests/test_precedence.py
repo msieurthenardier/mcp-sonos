@@ -331,14 +331,14 @@ def test_pause_between_two_songs_holds_the_second(monkeypatch, house):
     ctl, kitchen = house.ctl, house.kitchen
     urls, _ = start_playlist(house)
     gate = Gate()
-    resolve = ctl.playlists._resolve_coordinator
+    playable = ctl.playlists._playable
 
-    def slow_resolve(name):
+    def slow_playable(item):  # between choosing the song and sending it
         if threading.current_thread().name.startswith("playlist-") and not gate.entered.is_set():
             gate()
-        return resolve(name)
+        return playable(item)
 
-    monkeypatch.setattr(ctl.playlists, "_resolve_coordinator", slow_resolve)
+    monkeypatch.setattr(ctl.playlists, "_playable", slow_playable)
     at(kitchen, "0:02:59")
     ticks(ctl)
     transport(kitchen, "STOPPED")

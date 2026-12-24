@@ -64,7 +64,8 @@ def _make_mcp_hosted_playlist(controller: SonosController, name: str) -> None:
     """An MCP-hosted URL routes `playlist_play` to the worker engine, so
     a session is observable (external URLs route to the native-queue engine,
     which keeps none)."""
-    url = f"http://{controller._host_ip}:{controller.audio.port}/tts/fake.wav"
+    url = f"http://{controller._host_ip}:{controller.audio.port}/fake.wav"
+    (controller.cache_dir / "fake.wav").write_bytes(b"RIFF")
     controller.playlists.create(name)
     controller.playlists.add(name, url, title="Track A")
 

@@ -103,11 +103,11 @@ def test_one_call_mixes_all_four_and_albums_play_in_order(made):
     assert [i["title"] for i in items] == ["DJ: hello", "d1t1", "d1t2", "d2t1", "web", "Ex"]
     assert [i["kind"] for i in items] == ["voice"] + ["track"] * 5
     assert items[1] == {
-        "kind": "track", "url": f"http://{HOST}:{PORT}/m/CD1-1.mp3", "title": "d1t1",
+        "id": items[1]["id"], "kind": "track", "url": f"http://{HOST}:{PORT}/m/CD1-1.mp3", "title": "d1t1",
         "artist": "Band", "album": "Set", "duration": 0.1, "file": "Music/Set/CD1/1.mp3",
     }
-    assert set(items[4]) == {"kind", "url", "title"}  # as before
-    assert set(items[0]) == {"kind", "url", "title", "text"}
+    assert set(items[4]) == {"id", "kind", "url", "title"}
+    assert set(items[0]) == {"id", "kind", "url", "title", "text"}
     assert "artist" not in items[5]  # untagged: left out
 
 

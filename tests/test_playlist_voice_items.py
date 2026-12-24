@@ -143,11 +143,13 @@ def wait_gone(mgr, speaker, timeout=2.0):
 
 
 def test_to_dict_kinds():
-    assert PlaylistItem(url="http://a/x.mp3", title="T").to_dict() == {
-        "kind": "track", "url": "http://a/x.mp3", "title": "T",
+    track = PlaylistItem(url="http://a/x.mp3", title="T")
+    assert track.to_dict() == {
+        "id": track.id, "kind": "track", "url": "http://a/x.mp3", "title": "T",
     }
-    d = PlaylistItem(url=VOICE_URL, title="DJ: hi", text="hi").to_dict()
-    assert d == {"kind": "voice", "url": VOICE_URL, "title": "DJ: hi", "text": "hi"}
+    voice = PlaylistItem(url=VOICE_URL, title="DJ: hi", text="hi")
+    d = voice.to_dict()
+    assert d == {"id": voice.id, "kind": "voice", "url": VOICE_URL, "title": "DJ: hi", "text": "hi"}
 
 
 def test_add_voice_default_and_custom_title_and_strip():

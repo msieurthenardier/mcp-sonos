@@ -41,9 +41,9 @@ this, but it breaks assumptions the code relies on:
 - [x] A stop, pause, or volume call takes effect while another client's clip or announcement is playing; a stop or pause also cancels any pending queue resume, and a stop that did not stop anything is never reported as success *(behavior-test-backed)*
 - [x] No tool call depends on an HTTP request staying open for the length of a long clip or stream
 - [x] The containerized service finds the speakers, and they audibly play audio it hosts, including announcements *(behavior-test-backed)*
-- [ ] The service comes back unattended after a crash or a container-engine restart, and reports whether it is healthy
-- [ ] After a restart, saved playlists (voice items included) are intact, and one that was playing is playing again, without duplicating or interrupting playback that continued on the speakers or that someone else has since started *(behavior-test-backed)*
-- [ ] Disk use by generated speech and staged files is bounded, and eviction never breaks a saved playlist
+- [x] The service comes back unattended after a crash or a container-engine restart, and reports whether it is healthy
+- [x] After a restart, saved playlists (voice items included) are intact, and one that was playing is playing again, without duplicating or interrupting playback that continued on the speakers or that someone else has since started *(behavior-test-backed)*
+- [x] Disk use by generated speech and staged files is bounded, and eviction never breaks a saved playlist
 - [x] stdio is gone, and the docs take a user from a clean checkout to a connected client, including migration from the stdio setup
 
 ## Stakeholders
@@ -65,10 +65,11 @@ this, but it breaks assumptions the code relies on:
 - Grouping invariants in CLAUDE.md still hold.
 - Operator decisions (2026-12-22):
   - Playback resumes only after outages under 5 minutes. After longer ones, playlists stay saved but silent.
-  - Resume starts at the beginning of the interrupted track.
+  - ~~Resume starts at the beginning of the interrupted track.~~ Changed 2026-12-23: it continues where it left off.
   - A speaker found stopped after a restart is resumed within that limit, accepting that a person may have stopped it.
   - Simultaneous announcements on the same speakers play one after the other.
   - The service may start at Windows login rather than at boot.
+  - No second-computer check in a flight (2026-12-23): the operator tests that in daily use.
 - Out of scope: HLS/transcoding, multiple households, web UI, per-user permissions.
 
 ## Environment Requirements
@@ -93,5 +94,5 @@ this, but it breaks assumptions the code relies on:
 
 - [x] Flight 1: [Walking skeleton](flights/01-walking-skeleton/flight.md). A containerized service offering authenticated HTTPS to a LAN client, with stdio removed
 - [x] Flight 2: [Shared control](flights/02-shared-control/flight.md). Safe concurrent clients, non-blocking playback, stop/pause/resume semantics, both Known Issues
-- [ ] Flight 3: Durability. Saved playlists, resume after restart, bounded storage, unattended recovery, migration docs, full real-speaker verification, the second-computer check deferred from Flight 2
+- [x] Flight 3: [Durability](flights/03-durability/flight.md). Saved playlists, resume after restart, network drops, bounded storage, unattended recovery
 - [ ] Flight 4 *(optional)*: Alignment. Hands-on session connecting real clients and tuning behavior together
