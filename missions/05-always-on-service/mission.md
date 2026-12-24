@@ -37,9 +37,9 @@ this, but it breaks assumptions the code relies on:
 ## Success Criteria
 - [ ] An MCP client on the LAN connects over HTTPS with a valid token, and can list and control the real speakers *(behavior-test-backed)*
 - [x] Requests with a missing or wrong token are refused, and the service refuses to start with no token configured
-- [ ] With several clients connected, conflicting calls never corrupt grouping or playlist state *(behavior-test-backed)*
-- [ ] A stop, pause, or volume call takes effect while another client's clip or announcement is playing; a stop or pause also cancels any pending queue resume, and a stop that did not stop anything is never reported as success *(behavior-test-backed)*
-- [ ] No tool call depends on an HTTP request staying open for the length of a long clip or stream
+- [x] With several clients connected, conflicting calls never corrupt grouping or playlist state *(behavior-test-backed)*
+- [x] A stop, pause, or volume call takes effect while another client's clip or announcement is playing; a stop or pause also cancels any pending queue resume, and a stop that did not stop anything is never reported as success *(behavior-test-backed)*
+- [x] No tool call depends on an HTTP request staying open for the length of a long clip or stream
 - [x] The containerized service finds the speakers, and they audibly play audio it hosts, including announcements *(behavior-test-backed)*
 - [ ] The service comes back unattended after a crash or a container-engine restart, and reports whether it is healthy
 - [ ] After a restart, saved playlists (voice items included) are intact, and one that was playing is playing again, without duplicating or interrupting playback that continued on the speakers or that someone else has since started *(behavior-test-backed)*
@@ -84,7 +84,7 @@ this, but it breaks assumptions the code relies on:
 - ~~What do long-running play calls return, and how does a caller learn the clip ended?~~ Resolved 2026-12-23: they return once playing starts, and callers poll `now_playing`; see Flight 2.
 
 ## Known Issues
-- [ ] Within about 5 s of a regroup, `resume`, `next_track`, and `previous_track` can falsely raise `SoCoSlaveException`, while `pause`, `stop`, and `playlist_stop` swallow it, so a stop can silently do nothing (extends the Mission 04 debrief item, High).
+- [x] Within about 5 s of a regroup, `resume`, `next_track`, and `previous_track` can falsely raise `SoCoSlaveException`, while `pause`, `stop`, and `playlist_stop` swallow it, so a stop can silently do nothing (extends the Mission 04 debrief item, High). Fixed in Flight 2.
 - [x] The audio host uses a single-threaded `HTTPServer` although documented as threaded, so one slow speaker fetch can block others. Fixed in [Sortie 02](../../sorties/02-music-library/flight.md).
 
 ## Flights
@@ -92,6 +92,6 @@ this, but it breaks assumptions the code relies on:
 > **Note:** These are tentative suggestions, not commitments. Flights are planned and created one at a time as work progresses. This list will evolve based on discoveries during implementation.
 
 - [x] Flight 1: [Walking skeleton](flights/01-walking-skeleton/flight.md). A containerized service offering authenticated HTTPS to a LAN client, with stdio removed
-- [ ] Flight 2: [Shared control](flights/02-shared-control/flight.md). Safe concurrent clients, non-blocking playback, stop/pause/resume semantics, both Known Issues
-- [ ] Flight 3: Durability. Saved playlists, resume after restart, bounded storage, unattended recovery, migration docs, full real-speaker verification
+- [x] Flight 2: [Shared control](flights/02-shared-control/flight.md). Safe concurrent clients, non-blocking playback, stop/pause/resume semantics, both Known Issues
+- [ ] Flight 3: Durability. Saved playlists, resume after restart, bounded storage, unattended recovery, migration docs, full real-speaker verification, the second-computer check deferred from Flight 2
 - [ ] Flight 4 *(optional)*: Alignment. Hands-on session connecting real clients and tuning behavior together

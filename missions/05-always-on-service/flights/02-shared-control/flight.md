@@ -1,6 +1,6 @@
 # Flight: Shared Control
 
-**Status**: in-flight
+**Status**: landed
 **Mission**: [Always-On Sonos Service](../../mission.md)
 
 ## Contributing to Criteria
@@ -140,7 +140,7 @@ each interleaving rather than sleeps.
 - [x] `stop-means-stop` - App-stop probe, activities, newest request wins, verified stop and pause, worker and existing queue resume on the new rules (DD-3, DD-8, DD-9)
 - [x] `play-now` - Non-blocking playback, background queue return, music that stays with its group (DD-3, DD-5)
 - [x] `announcements` - Announcement line, giving back, release docs, version 1.2.0 (DD-4, DD-6, DD-7)
-- [ ] `live-verification` *(interactive)* - Behavior tests on the test stack, second-computer check, then update the live service with the operator's go-ahead
+- [x] `live-verification` *(interactive)* - Behavior tests on the test stack, second-computer check, then update the live service with the operator's go-ahead
 
 ---
 
