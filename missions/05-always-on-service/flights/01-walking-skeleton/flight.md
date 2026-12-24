@@ -28,7 +28,7 @@ use and long calls belong to Flight 2; durable state and recovery to Flight 3.
 ### Design Decisions
 
 **Bridge networking with published ports**: the service publishes audio port 8765 and Caddy publishes 8443. `HOST_IP` is mandatory in Compose.
-- Rationale: probed 2026-12-22. An idle speaker fetched and played a silent WAV from a bridge container via `192.168.86.37:8765`, passing the existing Windows Firewall rule (TCP 8000-8999). Containers also reach all speakers on port 1400. Both ports sit inside that rule, so no firewall change is needed.
+- Rationale: probed 2026-12-22. An idle speaker fetched and played a silent WAV from a bridge container via `192.168.1.37:8765`, passing the existing Windows Firewall rule (TCP 8000-8999). Containers also reach all speakers on port 1400. Both ports sit inside that rule, so no firewall change is needed.
 - Trade-off: requests arrive from the Docker gateway address (observed `172.17.0.1`), so source IPs cannot be used for access control or to identify a speaker. SSDP will not work, and discovery uses seeds or the scan derived from `HOST_IP`. A container cannot connect back to the PC's own LAN IP, so health checks use loopback.
 
 **TLS in a Caddy sidecar with its internal CA**: Caddy terminates HTTPS on 8443, proxies only `/mcp` to the service over the private Compose network, and answers every other path with an explicit 404 (its default is an empty 200, which would mislead clients probing `/.well-known/*`). The service's own HTTP port is never published.
@@ -76,7 +76,7 @@ use and long calls belong to Flight 2; durable state and recovery to Flight 3.
 - [x] WSL reaches a container's published port on the PC's own LAN IP (probed)
 - [x] Containers have outbound internet access for the first voice download (about 60 MB)
 - [x] `uvx`-pinned stdio server connects in Claude Code, before leg 1 starts
-- [x] Operator: DHCP reservation for `192.168.86.37` (operator reports it set in the router, 2026-12-23; not yet tested across a PC restart)
+- [x] Operator: DHCP reservation for `192.168.1.37` (operator reports it set in the router, 2026-12-23; not yet tested across a PC restart)
 - [x] Operator available for the audible check in leg 2
 
 ---

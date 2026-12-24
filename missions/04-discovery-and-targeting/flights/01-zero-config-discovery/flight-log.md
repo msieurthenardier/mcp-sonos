@@ -241,13 +241,13 @@ green with no anomalies. Leg 03 not yet run.
 ## Flight Director Notes
 
 ### 2026-09-28: Planning probes (ground truth for the design decisions)
-- `lan_host_ip()` returns `192.168.86.173` (`eth1 /24`). The other adapters
+- `lan_host_ip()` returns `192.168.1.173` (`eth1 /24`). The other adapters
   are `lo` and `10.255.255.254/32`.
-- Bounded `scan_network(networks_to_scan=["192.168.86.0/24"])` found all 5
+- Bounded `scan_network(networks_to_scan=["192.168.1.0/24"])` found all 5
   speakers in 5 of 5 runs, taking 0.51–0.59 s each.
-- `SoCo("192.168.86.53").visible_zones` returns the 5 speakers. `all_zones`
+- `SoCo("192.168.1.53").visible_zones` returns the 5 speakers. `all_zones`
   returns those plus the Boost at `.48`.
-- A dead seed (`192.168.86.200`) takes about 4.1 s to fail with
+- A dead seed (`192.168.1.200`) takes about 4.1 s to fail with
   `ConnectionError`. That cost is why the flight adds a quick TCP 1400 gate.
 - FastMCP passes the exception text word for word as `ToolError`.
 - Four smoke scripts `setdefault` placeholder `SONOS_IPS` (`192.168.1.5x`).
@@ -327,7 +327,7 @@ green with no anomalies. Leg 03 not yet run.
   hardware check found 5/5 speakers.
 - The Flight Director re-ran `discovery_smoke.py` three times as fresh
   processes:
-  - Run 1 exited 1: `Error calling tool 'list_speakers': HTTPConnectionPool(host='192.168.86.51', port=1400) ... [Errno 101] Network is unreachable`.
+  - Run 1 exited 1: `Error calling tool 'list_speakers': HTTPConnectionPool(host='192.168.1.51', port=1400) ... [Errno 101] Network is unreachable`.
   - The other two runs exited 0, with the first call taking 3.53 s and
     0.80 s.
 - Root cause, isolated by probes:

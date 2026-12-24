@@ -16,7 +16,7 @@ Two gaps surfaced on 2026-09-27 while running the Mission 03 hardware smoke
 tests:
 
 - **Discovery.** The operator's `SONOS_IPS` pin listed four speakers; the
-  household has five. Patio (192.168.86.49) was invisible to every tool
+  household has five. Patio (192.168.1.49) was invisible to every tool
   because a pinned list is exhaustive — nothing beyond it is ever discovered.
   Unpinned discovery isn't a usable alternative today: on this WSL2 host SSDP
   multicast found nothing in 3/3 runs (5 s timeout each), while a direct

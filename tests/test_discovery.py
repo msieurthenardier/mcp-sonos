@@ -390,12 +390,12 @@ def test_no_speakers_found_message_includes_learned_seed_outcomes(monkeypatch):
 
 def test_scan_network_adapter_prefix_24_stays_24(monkeypatch):
     monkeypatch.delenv("SONOS_SCAN_NETWORKS", raising=False)
-    monkeypatch.setattr(sp, "lan_host_ip", lambda: "192.168.86.173")
-    adapter = _FakeIfaddrAdapter([_FakeIfaddrIP("192.168.86.173", 24)])
+    monkeypatch.setattr(sp, "lan_host_ip", lambda: "192.168.1.173")
+    adapter = _FakeIfaddrAdapter([_FakeIfaddrIP("192.168.1.173", 24)])
     monkeypatch.setattr(sp.ifaddr, "get_adapters", lambda: [adapter])
 
     networks, rejected = sp._scan_networks()
-    assert networks == ["192.168.86.0/24"]
+    assert networks == ["192.168.1.0/24"]
     assert rejected == []
 
 

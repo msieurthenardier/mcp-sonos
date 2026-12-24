@@ -16,7 +16,7 @@ Planned and design-reviewed. Status `ready`. Execution not yet started.
 
 #### Notes
 Manual hardware gate, run via a throwaway SoCo spike (not committed) against the
-live Kitchen zone (192.168.86.53), whose coordinator is **Patio** (192.168.86.49)
+live Kitchen zone (192.168.1.53), whose coordinator is **Patio** (192.168.1.49)
 — queue ops correctly resolved to and ran on the coordinator, validating the
 per-coordinator design decision live.
 

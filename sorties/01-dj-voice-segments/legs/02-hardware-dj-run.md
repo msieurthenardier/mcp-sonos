@@ -14,7 +14,7 @@ anything the run surfaces.
   authorized a fully autonomous run. Their listening check moves to the
   morning.
 - Target: speaker **Kitchen**. At planning time (2026-10-10, `list_speakers`)
-  it is a standalone coordinator at 192.168.86.53, volume 22. The other
+  it is a standalone coordinator at 192.168.1.53, volume 22. The other
   four speakers are grouped under Fireplace Room. Playing on Kitchen with the
   default `detach=True` touches no other group.
 - The leg 1 flight-log entry lists anything the hardware run should watch
