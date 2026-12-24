@@ -1,6 +1,6 @@
 # Mission: Always-On Sonos Service
 
-**Status**: active
+**Status**: completed
 
 ## Outcome
 Sonos control is a standing service on the operator's PC instead of a process
@@ -35,7 +35,7 @@ this, but it breaks assumptions the code relies on:
   sit in their own network namespace, off the LAN.
 
 ## Success Criteria
-- [ ] An MCP client on the LAN connects over HTTPS with a valid token, and can list and control the real speakers *(behavior-test-backed)*
+- [ ] An MCP client on the LAN connects over HTTPS with a valid token, and can list and control the real speakers *(behavior-test-backed)*. Partially met: proven from WSL and Windows on the host PC, not from another device
 - [x] Requests with a missing or wrong token are refused, and the service refuses to start with no token configured
 - [x] With several clients connected, conflicting calls never corrupt grouping or playlist state *(behavior-test-backed)*
 - [x] A stop, pause, or volume call takes effect while another client's clip or announcement is playing; a stop or pause also cancels any pending queue resume, and a stop that did not stop anything is never reported as success *(behavior-test-backed)*
@@ -95,4 +95,4 @@ this, but it breaks assumptions the code relies on:
 - [x] Flight 1: [Walking skeleton](flights/01-walking-skeleton/flight.md). A containerized service offering authenticated HTTPS to a LAN client, with stdio removed
 - [x] Flight 2: [Shared control](flights/02-shared-control/flight.md). Safe concurrent clients, non-blocking playback, stop/pause/resume semantics, both Known Issues
 - [x] Flight 3: [Durability](flights/03-durability/flight.md). Saved playlists, resume after restart, network drops, bounded storage, unattended recovery
-- [ ] Flight 4 *(optional)*: Alignment. Hands-on session connecting real clients and tuning behavior together
+- [ ] Flight 4 *(optional, not flown)*: Alignment. Hands-on session connecting real clients and tuning behavior together
