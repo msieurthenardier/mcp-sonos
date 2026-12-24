@@ -260,18 +260,18 @@ def test_no_host_config_routes_to_worker():
 # Q6-partial: worker-active → queue-play eviction handoff (DD-D)
 # ---------------------------------------------------------------------------
 
-def test_queue_play_evicts_worker_before_queue_load():
-    """DD-D: existing worker session stopped+joined BEFORE queue is cleared/loaded.
+def test_queue_play_retires_worker_before_queue_load():
+    """DD-D: the worker session is stopped and deregistered BEFORE the queue is
+    cleared/loaded, so its worker sends no more commands.
 
-    We verify the invariant by patching coord.clear_queue to assert the worker
-    thread has already exited at the moment the queue is cleared.
+    It is no longer joined: a join under the control lock would deadlock with
+    a worker waiting for that lock.
     """
     speaker = SoCoFake(player_name="Kitchen", uid="RINCON_EVICT001")
     mgr = _make_manager(speaker, _HOST_IP, _AUDIO_PORT)
 
     with worker_session(mgr, speaker, playlist_name="worker_pl") as sess:
         assert speaker.uid in mgr._sessions
-        worker_thread = sess.thread
 
         # Now start an all-external playlist — should evict the worker.
         mgr.create("queue_pl")
@@ -280,12 +280,12 @@ def test_queue_play_evicts_worker_before_queue_load():
             {"url": "http://cdn.example.com/b.mp3", "title": "B"},
         ])
 
-        # Track when clear_queue is invoked relative to worker thread state.
-        clear_queue_worker_alive = []
+        # Track the worker session's state when clear_queue is invoked.
+        at_clear = []
         original_clear = speaker.clear_queue
 
         def patched_clear():
-            clear_queue_worker_alive.append(worker_thread.is_alive())
+            at_clear.append((sess.stop_event.is_set(), speaker.uid in mgr._sessions))
             original_clear()
 
         speaker.clear_queue = patched_clear
@@ -293,11 +293,9 @@ def test_queue_play_evicts_worker_before_queue_load():
         result = mgr.play("Kitchen", "queue_pl")
 
         assert result["engine"] == "native_queue"
-        # At the time clear_queue was called, the worker thread must be dead.
-        assert len(clear_queue_worker_alive) >= 1, "clear_queue was never called"
-        assert not clear_queue_worker_alive[0], (
-            "DD-D violated: clear_queue was called while the worker thread was still alive"
-        )
+        assert at_clear == [(True, False)], "DD-D violated: worker not retired first"
+        sess.thread.join(timeout=2.0)
+        assert not sess.thread.is_alive()
 
 
 # ---------------------------------------------------------------------------
@@ -413,8 +411,8 @@ def test_status_no_session_stopped_returns_idle():
     assert "speaker" in result
 
 
-def test_next_track_no_session_swallows_soco_error():
-    """next_track swallows SoCo errors and returns a sensible dict."""
+def test_next_track_no_session_reports_soco_error():
+    """next_track raises when the speaker refuses, instead of swallowing it."""
     speaker = SoCoFake(player_name="Kitchen", uid="RINCON_NOSESS006")
     mgr = _make_manager(speaker, _HOST_IP, _AUDIO_PORT)
 
@@ -423,11 +421,8 @@ def test_next_track_no_session_swallows_soco_error():
         raise RuntimeError("SoCo UPnP error: end of queue")
     speaker.next = bad_next  # type: ignore
 
-    result = mgr.next_track("Kitchen")
-
-    # Must not raise; returns a dict with engine key.
-    assert result.get("engine") == "native_queue"
-    assert "speaker" in result
+    with pytest.raises(RuntimeError, match="end of queue"):
+        mgr.next_track("Kitchen")
 
 
 def test_worker_session_path_unchanged_for_next():
@@ -552,74 +547,35 @@ def test_play_mode_set_before_play_from_queue():
 
 
 # ---------------------------------------------------------------------------
-# Leg 2: SoCoSlaveException retry flushes the speakers cache
+# SoCoSlaveException retry flushes SoCo's topology cache
 # ---------------------------------------------------------------------------
 
 def test_slave_exception_retry_flushes_cache_and_succeeds():
-    """On SoCoSlaveException, invalidate_speakers_cache is called before re-resolving.
-
-    The retry must:
-    1. Call invalidate_speakers_cache() exactly once.
-    2. Re-resolve the coordinator (a second speaker is returned the second time).
-    3. Call play_from_queue on the fresh coordinator; the whole play() succeeds.
-    """
+    """On SoCoSlaveException, SoCo's topology cache is cleared, the named
+    speaker's coordinator is re-read, and the command is retried once. The
+    retry never re-resolves by name, so it can never discover."""
     from soco.exceptions import SoCoSlaveException
 
-    stale_coord = SoCoFake(player_name="Kitchen", uid="RINCON_STALE001")
-    fresh_coord = SoCoFake(player_name="Kitchen", uid="RINCON_FRESH001")
-
-    # play() itself calls _resolve_coordinator once to get the speaker, then
-    # _play_via_queue calls it a second time to get the coordinator.  Both of
-    # those initial calls must return stale_coord so the coordinator handed to
-    # _play_from_queue_with_stale_coord_retry is stale.  The third call (the
-    # retry inside the exception handler) must return fresh_coord.
+    speaker = SoCoFake(player_name="Kitchen", uid="RINCON_STALE001")
+    speaker.play_from_queue_raise = SoCoSlaveException("not the coordinator")
     resolve_calls: list[str] = []
 
     def resolve(name: str) -> tuple:
         resolve_calls.append(name)
-        if len(resolve_calls) <= 2:
-            return stale_coord, stale_coord
-        return fresh_coord, fresh_coord
-
-    # stale_coord.play_from_queue raises SoCoSlaveException on its first call.
-    stale_coord.play_from_queue_raise = SoCoSlaveException("not the coordinator")
-
-    # Pre-populate stale_coord queue so add_multiple_to_queue records items there.
-    # (The queue path clears + loads into whatever coord is returned first.)
-    # We need both fakes to have queue support; stale_coord does the queue ops,
-    # fresh_coord only gets play_from_queue.
-
-    invalidate_calls: list[int] = []
-
-    def spy_invalidate() -> None:
-        invalidate_calls.append(1)
+        return speaker, speaker
 
     mgr = PlaylistManager(
-        resolve_coordinator=resolve,
-        host_ip=_HOST_IP,
-        audio_port=_AUDIO_PORT,
-        invalidate_speakers_cache=spy_invalidate,
+        resolve_coordinator=resolve, host_ip=_HOST_IP, audio_port=_AUDIO_PORT
     )
-
     _external_playlist(mgr, "retry_pl", [
         {"url": "http://cdn.example.com/r1.mp3", "title": "R1"},
     ])
 
     result = mgr.play("Kitchen", "retry_pl")
 
-    # Play succeeded.
     assert result["engine"] == "native_queue"
     assert result["started"] is True
-
-    # invalidate_speakers_cache was called exactly once during the retry.
-    assert len(invalidate_calls) == 1, (
-        f"Expected invalidate_speakers_cache called once, got {len(invalidate_calls)}"
-    )
-
-    # Re-resolution happened (resolve called more than once: initial + retry).
-    assert len(resolve_calls) >= 2, (
-        f"Expected coordinator re-resolved on retry, got {len(resolve_calls)} resolve calls"
-    )
-
-    # The fresh coordinator's play_from_queue succeeded (it's in PLAYING state).
-    assert fresh_coord._transport["current_transport_state"] == "PLAYING"
+    assert resolve_calls == ["Kitchen"]
+    assert speaker.zone_group_state.clear_cache_count == 1
+    assert speaker.call_log.count("play_from_queue") == 2
+    assert speaker._transport["current_transport_state"] == "PLAYING"

@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import tempfile
 import sys
 import threading
 import urllib.request
@@ -217,8 +218,16 @@ def synthesize(
 
     pv = _VoiceCache.get(voice_name)
     syn_config = SynthesisConfig(length_scale=length_scale)
-    tmp = out.with_suffix(".wav.part")
-    with wave.open(str(tmp), "wb") as wav:
-        pv.synthesize_wav(text, wav, syn_config=syn_config)
-    tmp.rename(out)
+    # A temporary file of its own: the same text may be being synthesized by
+    # another call right now.
+    fd, name = tempfile.mkstemp(dir=cache_dir, prefix=out.stem, suffix=".wav.part")
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        with wave.open(str(tmp), "wb") as wav:
+            pv.synthesize_wav(text, wav, syn_config=syn_config)
+        tmp.chmod(0o644)
+        tmp.replace(out)
+    finally:
+        tmp.unlink(missing_ok=True)
     return out

@@ -179,9 +179,13 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
     ) -> dict:
         """Play an arbitrary HTTP URL on a target set of speakers, grouped together.
 
-        For a finite clip (an .mp3 file). BLOCKS until the clip finishes. Do
-        NOT use this for a never-ending radio stream — it will hang. Use
-        `play_stream` for live radio. See `speakers` / `detach` for the
+        For a finite clip (an .mp3 file). Returns once the speaker plays, NOT
+        when the clip ends: `now_playing` tells that. To play several files in
+        a row use a playlist, since a second call cuts the first off. Errors if
+        the speaker did not play the clip. `replaced: true` means a newer
+        request took the speakers while it was starting. Use `play_stream` for
+        live radio. `after_announcement: true` means a `say` took over while it
+        was starting; it plays once the speech ends. See `speakers` / `detach` for the
         target-set contract shared by every audio-sending tool.
         """
         return controller.play_url(speakers, url, title=title, detach=detach)
@@ -198,6 +202,9 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
         detach: DetachFlag = True,
     ) -> dict:
         """Play a live, never-ending radio stream on a target set — returns immediately.
+
+        `replaced: true` means a newer request took the speakers first;
+        `after_announcement: true` that the stream starts once a `say` ends.
 
         Use this (not `play_url`) for radio streams. Handles the speaker-model
         differences in how live streams must be started, and confirms the
@@ -221,6 +228,9 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
     ) -> dict:
         """Play a local audio file on a target set, served in place by the MCP host's audio server.
 
+        Returns once the speaker plays, like `play_url`; for several songs in
+        a row use a playlist.
+
         See `speakers` / `detach` for the target-set contract shared by
         every audio-sending tool.
         """
@@ -228,27 +238,51 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
 
     @mcp.tool
     def pause(speaker: SpeakerName) -> dict:
-        """Pause playback on the speaker's group."""
+        """Pause playback on the speaker's group, and confirm it went quiet.
+
+        Errors if it keeps playing: a source that cannot pause (often a radio
+        stream) says to use `stop`. A paused playlist does not advance.
+        """
         return controller.pause(speaker)
 
     @mcp.tool
     def resume(speaker: SpeakerName) -> dict:
-        """Resume paused playback on the speaker's group."""
+        """Resume paused playback, a playlist included; a paused stream is loaded again.
+
+        Errors if the speaker refuses or an announcement is playing. It does
+        nothing and returns `replaced: true` if a newer request took over.
+        """
         return controller.resume(speaker)
 
     @mcp.tool
     def stop(speaker: SpeakerName) -> dict:
-        """Stop playback on the speaker's group."""
+        """Stop playback on the speaker's group, and confirm it stopped.
+
+        Ends a playlist, a starting stream or an announcement, and keeps a
+        queue from coming back after a clip. Errors if the speaker keeps
+        playing. `replaced: true` means music requested after this `stop` is
+        playing instead.
+        """
         return controller.stop(speaker)
 
     @mcp.tool
     def next_track(speaker: SpeakerName) -> dict:
-        """Skip to the next track in the speaker's queue."""
+        """Skip to the next track of the playlist or queue.
+
+        On a running playlist the skip is `signaled`, not confirmed. Errors if
+        the speaker refuses or an announcement is playing. It does nothing and
+        returns `replaced: true` if a newer request took over.
+        """
         return controller.next_track(speaker)
 
     @mcp.tool
     def previous_track(speaker: SpeakerName) -> dict:
-        """Skip to the previous track in the speaker's queue."""
+        """Go back to the previous track of the playlist or queue.
+
+        On a running playlist this is `signaled`, not confirmed. Errors if the
+        speaker refuses or an announcement is playing. It does nothing and
+        returns `replaced: true` if a newer request took over.
+        """
         return controller.previous_track(speaker)
 
     # ---- volume -------------------------------------------------------------
@@ -291,12 +325,16 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
         coordinator: SpeakerName,
         members: Annotated[list[str], Field(description="Speaker names to join under the coordinator.")],
     ) -> dict:
-        """Group speakers under one coordinator. Followers mirror the coordinator's audio."""
+        """Group speakers under one coordinator. Followers mirror the coordinator's audio.
+
+        An unknown speaker name fails before anything is regrouped."""
         return controller.group(coordinator, members)
 
     @mcp.tool
     def ungroup(speaker: SpeakerName) -> dict:
-        """Detach the speaker from its current group (it becomes coordinator-of-one)."""
+        """Detach the speaker from its current group (it becomes coordinator-of-one).
+
+        Errors if the speaker could not be detached."""
         return controller.ungroup(speaker)
 
     @mcp.tool
@@ -306,7 +344,9 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
 
     @mcp.tool
     def dissolve_all_groups() -> dict:
-        """Ungroup every speaker so each plays independently."""
+        """Ungroup every speaker so each plays independently.
+
+        Tries all of them, then errors naming any that could not be ungrouped."""
         return controller.dissolve_all_groups()
 
     # ---- TTS ----------------------------------------------------------------
@@ -329,14 +369,21 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
             ),
         ],
         text: Annotated[str, Field(description="What to say. Plain text; synthesized via Piper neural TTS.")],
-        volume: Annotated[int | None, Field(ge=0, le=100, description="Optional volume for the announcement (applied to every speaker that ends up playing).")] = None,
+        volume: Annotated[int | None, Field(ge=0, le=100, description="Optional volume for the announcement (applied to every speaker that ends up playing). A speaker whose music comes back returns to its previous volume.")] = None,
         lang: Annotated[str, Field(description="Deprecated. Ignored. Voice selection is set process-wide via the PIPER_VOICE env var.")] = "en",
         detach: DetachFlag = True,
     ) -> dict:
         """Speak text on a target set of speakers, or on ['all'] for a synced whole-house broadcast.
 
-        Blocks until playback finishes. Returned dict includes which
-        speakers were actually affected.
+        Afterwards the speakers go back to what they were playing (playlist,
+        song, stream or queue, where it was; paused stays paused), unless
+        `stop`, `pause` or newer music came first. `volume` applies to the
+        speech only where music comes back. Speakers split off their
+        group stay silent. Announcements on the same speakers wait in line
+        (8 at most; more is an error). Returns when the speech ends, or after
+        60 s with `finished: false` while it goes on: do not send it again.
+        `interrupted: true` means a `stop`, `pause`, newer music or a
+        grouping call cut it off.
         """
         return controller.say(speakers, text, volume=volume, lang=lang, detach=detach)
 
@@ -522,7 +569,8 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
 
         Use this to play a music blog (e.g. Said the Gramophone) when you only
         have the page URL, not the individual track URLs. Creates the playlist
-        (or replaces it if the name exists). By default takes the first `limit`
+        (or replaces its contents in one step if the name exists; on failure the
+        old contents stay). By default takes the first `limit`
         tracks; use `offset` to page deeper or `shuffle=true` for a random
         selection. **Pass `speakers` to build AND start playback in this single
         call** — then you are done, no separate playlist_play needed. See
@@ -566,8 +614,9 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
         Forms the target group first — see `speakers` / `detach` for the
         contract shared by every audio-sending tool — then plays items
         back-to-back on the resulting `coordinator` until the playlist ends
-        or playback is preempted (by another `say`, `play_url`, or `stop`).
-        External interruptions cleanly end the session. Returns immediately
+        or playback is preempted (by `play_url`, `play_stream`, `stop`, or a
+        stop in the Sonos app). `say` only interrupts it. `replaced: true` means a newer request took the
+        speakers first. Returns immediately
         with session info; control tools (`playlist_next`, `previous`,
         `stop`, `status`) accept any member of the resulting group, not
         just `coordinator`.
@@ -582,6 +631,11 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
 
         `speaker` can be any member of the group `playlist_play` formed,
         not just its `coordinator` — the session is found either way.
+
+        With a running playlist the skip is signaled, not confirmed. With
+        none, it acts on the speaker's queue and errors if the speaker refuses.
+        It does nothing and
+        returns `replaced: true` if a newer request took over.
         """
         return controller.playlists.next_track(speaker)
 
@@ -591,6 +645,11 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
 
         `speaker` can be any member of the group `playlist_play` formed,
         not just its `coordinator` — the session is found either way.
+
+        With a running playlist the skip is signaled, not confirmed. With
+        none, it acts on the speaker's queue and errors if the speaker refuses.
+        It does nothing and
+        returns `replaced: true` if a newer request took over.
         """
         return controller.playlists.previous_track(speaker)
 
@@ -609,6 +668,8 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
 
         `speaker` can be any member of the group `playlist_play` formed,
         not just its `coordinator` — the session is found either way.
+
+        While `running` is false, `engine` means nothing: it is only a default.
         """
         return controller.playlists.status(speaker)
 

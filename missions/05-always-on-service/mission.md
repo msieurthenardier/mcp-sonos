@@ -81,7 +81,7 @@ this, but it breaks assumptions the code relies on:
 - ~~Can a speaker fetch audio from a container on this PC?~~ Resolved 2026-12-22: yes. A speaker played a silent file from a bridge-network container through the existing firewall rule. Bridge mode with published ports is the chosen design; see Flight 1.
 - In bridge mode the container sees only a Docker-internal address, so setup must supply the PC's LAN IP explicitly.
 - How is the certificate trusted by each client? With no existing domain assumed, the default is a bundled TLS proxy with a private CA.
-- What do long-running play calls return, and how does a caller learn the clip ended?
+- ~~What do long-running play calls return, and how does a caller learn the clip ended?~~ Resolved 2026-12-23: they return once playing starts, and callers poll `now_playing`; see Flight 2.
 
 ## Known Issues
 - [ ] Within about 5 s of a regroup, `resume`, `next_track`, and `previous_track` can falsely raise `SoCoSlaveException`, while `pause`, `stop`, and `playlist_stop` swallow it, so a stop can silently do nothing (extends the Mission 04 debrief item, High).
@@ -92,6 +92,6 @@ this, but it breaks assumptions the code relies on:
 > **Note:** These are tentative suggestions, not commitments. Flights are planned and created one at a time as work progresses. This list will evolve based on discoveries during implementation.
 
 - [x] Flight 1: [Walking skeleton](flights/01-walking-skeleton/flight.md). A containerized service offering authenticated HTTPS to a LAN client, with stdio removed
-- [ ] Flight 2: Shared control. Safe concurrent clients, non-blocking playback, stop/pause/resume semantics, both Known Issues
+- [ ] Flight 2: [Shared control](flights/02-shared-control/flight.md). Safe concurrent clients, non-blocking playback, stop/pause/resume semantics, both Known Issues
 - [ ] Flight 3: Durability. Saved playlists, resume after restart, bounded storage, unattended recovery, migration docs, full real-speaker verification
 - [ ] Flight 4 *(optional)*: Alignment. Hands-on session connecting real clients and tuning behavior together

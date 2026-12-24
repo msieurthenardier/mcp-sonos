@@ -34,8 +34,9 @@ Thumbs.db
 # Local MCP server config (machine-specific IPs, for testing)
 .mcp.json
 
-# local env (real LAN IPs) — never commit; .env.example is the template
+# local env (real LAN IPs) — never commit; the *.example files are the templates
 .env
+.env.test
 
 # Runtime artifacts that don't belong in source
 *.log

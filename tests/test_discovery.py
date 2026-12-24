@@ -714,14 +714,26 @@ def test_reboot_clears_socos_cache(monkeypatch, stub_controller):
     assert fake.zone_group_state.clear_cache_count == 1
 
 
-def test_playlist_manager_invalidate_callback_clears_socos_cache(monkeypatch, stub_controller):
+def test_playlist_command_retry_clears_socos_cache(monkeypatch, stub_controller):
     fake = SoCoFake(player_name="Kitchen", uid="RINCON_K", household_id="H1")
+    fake.play_from_queue_raise = SoCoSlaveException("not the coordinator")
     monkeypatch.setattr(controller_mod.sp, "discover_speakers", lambda *a, **k: [fake])
-    stub_controller.list_speakers()
+    stub_controller.playlists.create("pl")
+    stub_controller.playlists.add("pl", "http://cdn.example.com/a.mp3")
 
-    stub_controller.playlists._invalidate_speakers_cache()
+    stub_controller.playlists.play("Kitchen", "pl")
 
     assert fake.zone_group_state.clear_cache_count == 1
+
+
+class _SlaveOnceFake(SoCoFake):
+    """`play_uri` raises `SoCoSlaveException` on the first call only."""
+
+    def play_uri(self, uri, title=None, force_radio=False):  # type: ignore[override]
+        if not hasattr(self, "clear_count_at_failure"):
+            self.clear_count_at_failure = self.zone_group_state.clear_cache_count
+            raise SoCoSlaveException("play_uri can only be called on the coordinator")
+        super().play_uri(uri, title)
 
 
 @pytest.fixture
@@ -766,36 +778,16 @@ class _SlaveOnPlayUriFake(SoCoFake):
 
 
 def test_say_inline_retry_clears_socos_cache(monkeypatch, stub_controller_say):
-    stale = _SlaveOnPlayUriFake(player_name="Kitchen", uid="RINCON_STALE", household_id="H1")
-    fresh = SoCoFake(player_name="Kitchen", uid="RINCON_FRESH", household_id="H1")
-    calls = {"n": 0}
-
-    def _fake_discover(*a, **kw):
-        calls["n"] += 1
-        return [stale] if calls["n"] == 1 else [fresh]
-
-    monkeypatch.setattr(controller_mod.sp, "discover_speakers", _fake_discover)
+    stale = _SlaveOnceFake(player_name="Kitchen", uid="RINCON_STALE", household_id="H1")
+    monkeypatch.setattr(controller_mod.sp, "discover_speakers", lambda *a, **k: [stale])
 
     stub_controller_say.say(["Kitchen"], "hello")
 
-    # Flight 2: `_plan_targets` now also clears SoCo's ZGS cache once,
-    # unconditionally, before its topology snapshot — on top of the
-    # pre-existing stale-coordinator retry's clear. That's a behavior
-    # INCREASE (more cache-clearing, not less), so the exact count goes
-    # from 1 to 2.
-    #
-    # Leg 4 (coordinator-view hardening) adds one more: `_execute_plan`
-    # now ends with an unconditional `_sync_view(c0, expect_coordinator=True)`
-    # — a forced fresh poll through c0 itself — before returning, so the
-    # count by the time `play_uri` raises goes from 2 to 3 total (the
-    # `_plan_targets` clear, then `_sync_view`'s), with one further clear
-    # after the failure (the stale-coordinator retry's `invalidate()`).
-    # The two assertions below keep the test's original intent ("the retry
-    # clears SoCo's cache") distinct from the pre-`play_uri` clears: two
-    # clears had already happened by the time `play_uri` raised, and at
-    # least one more happened afterward.
-    assert stale.clear_count_at_failure == 2
-    assert stale.zone_group_state.clear_cache_count == 3
+    # Three clears precede `play_uri` (who the announcement overlaps, the
+    # planner's snapshot, and `_execute_plan`'s closing `_sync_view`); the
+    # retry adds one more.
+    assert stale.clear_count_at_failure == 3
+    assert stale.zone_group_state.clear_cache_count == 4
 
 
 def test_ttl_expiry_does_not_clear_socos_cache(monkeypatch, stub_controller):
@@ -822,11 +814,11 @@ def test_ttl_expiry_does_not_clear_socos_cache(monkeypatch, stub_controller):
 
 
 # ---------------------------------------------------------------------------
-# NoSpeakersFound propagating through the stale-coordinator retry
+# The stale-coordinator retry never discovers
 # ---------------------------------------------------------------------------
 
 
-def test_say_propagates_no_speakers_found_through_stale_retry(monkeypatch, stub_controller_say):
+def test_say_stale_retry_never_discovers(monkeypatch, stub_controller_say):
     stale = _SlaveOnPlayUriFake(player_name="Kitchen", uid="RINCON_STALE", household_id="H1")
     calls = {"n": 0}
 
@@ -834,34 +826,31 @@ def test_say_propagates_no_speakers_found_through_stale_retry(monkeypatch, stub_
         calls["n"] += 1
         if calls["n"] == 1:
             return [stale]
-        raise NoSpeakersFound("everything vanished mid-retry")
+        raise NoSpeakersFound("a retry must not get here")
 
     monkeypatch.setattr(controller_mod.sp, "discover_speakers", _fake_discover)
 
-    with pytest.raises(NoSpeakersFound):
+    with pytest.raises(controller_mod.GroupingError):
         stub_controller_say.say(["Kitchen"], "hello")
+    assert calls["n"] == 1
 
 
-def test_play_via_queue_propagates_no_speakers_found_through_stale_retry():
-    stale_coord = SoCoFake(player_name="Kitchen", uid="RINCON_STALE001")
-    stale_coord.play_from_queue_raise = SoCoSlaveException("not the coordinator")
-
+def test_play_via_queue_stale_retry_never_re_resolves():
+    speaker = SoCoFake(player_name="Kitchen", uid="RINCON_STALE001")
+    speaker.play_from_queue_raise = SoCoSlaveException("not the coordinator")
     resolve_calls: list[str] = []
 
     def resolve(name: str) -> tuple:
         resolve_calls.append(name)
-        if len(resolve_calls) <= 2:
-            return stale_coord, stale_coord
-        raise NoSpeakersFound("everything vanished mid-retry")
+        if len(resolve_calls) > 1:
+            raise NoSpeakersFound("a retry must not get here")
+        return speaker, speaker
 
     mgr = PlaylistManager(
-        resolve_coordinator=resolve,
-        host_ip=_HOST_IP,
-        audio_port=_AUDIO_PORT,
-        invalidate_speakers_cache=lambda: None,
+        resolve_coordinator=resolve, host_ip=_HOST_IP, audio_port=_AUDIO_PORT
     )
     mgr.create("retry_pl")
     mgr.add_many("retry_pl", [{"url": "http://cdn.example.com/r1.mp3", "title": "R1"}])
 
-    with pytest.raises(NoSpeakersFound):
-        mgr.play("Kitchen", "retry_pl")
+    assert mgr.play("Kitchen", "retry_pl")["started"] is True
+    assert resolve_calls == ["Kitchen"]

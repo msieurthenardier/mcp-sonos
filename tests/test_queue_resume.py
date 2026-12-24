@@ -2,11 +2,11 @@
 
 Covers:
 - say() single-speaker resumes the queue after the announcement.
-- play_url() resumes the queue and blocks until clip-end.
+- play_url() returns at once; a watcher resumes the queue at clip-end.
 - play_file() inherits resume behaviour via play_url().
 - No-queue: resume is skipped (play_from_queue never called).
 - Worker session active: resume is skipped.
-- say("all"): _say_all path; resume not attempted.
+- say("all"): each speaker that was playing gets its own queue back.
 - Resume failure: play_from_queue raises, exception is swallowed (no raise).
 
 _wait_until_stopped is patched to return promptly in all tests so they run
@@ -15,8 +15,11 @@ without live hardware and without real time delays.
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from unittest.mock import patch
+
+from types import SimpleNamespace
 
 import pytest
 
@@ -55,7 +58,11 @@ def stub_controller(monkeypatch, tmp_path):
     monkeypatch.setattr(
         SonosController, "_wait_until_stopped", staticmethod(lambda *a, **kw: None)
     )
-    return SonosController(cache_dir=tmp_path)
+    monkeypatch.setattr(controller_mod, "CLIP_POLL_SECONDS", 0.001)
+    controller = SonosController(cache_dir=tmp_path)
+    yield controller
+    for activity in controller.activities.live():
+        controller.activities.end(activity)  # lets clip watchers go
 
 
 # _make_speaker_playing_queue is the shared builder from tests/_builders.py;
@@ -71,6 +78,14 @@ def _wire_speaker(monkeypatch, controller: SonosController, speaker: SoCoFake) -
     monkeypatch.setattr(sp_mod, "resolve_name", lambda speakers, name: speaker)
     # Force cache expiry so the fake is returned.
     controller._speakers_ts = 0.0
+
+
+def _end_clip(controller: SonosController, speaker: SoCoFake) -> None:
+    """The clip on `speaker` ends; wait for its watcher."""
+    speaker._transport = {"current_transport_state": "STOPPED"}
+    for thread in controller._clip_watchers:
+        thread.join(5.0)
+        assert not thread.is_alive()
 
 
 # ---------------------------------------------------------------------------
@@ -123,46 +138,23 @@ def test_say_resumes_with_non_default_play_mode(monkeypatch, stub_controller):
 # ---------------------------------------------------------------------------
 
 
-def test_play_url_resumes_queue_and_blocks(monkeypatch, stub_controller):
-    """play_url() must block (wait_until_stopped called), resume the queue,
-    and seek to the snapshot position."""
+def test_play_url_returns_at_once_and_resumes_when_the_clip_ends(
+    monkeypatch, stub_controller
+):
+    """play_url() returns once the clip plays; the watcher returns to the queue
+    and seeks to the snapshot position when it ends."""
     speaker = _make_speaker_playing_queue(playlist_position="3")
-    _wire_speaker(monkeypatch, stub_controller, speaker)
-
-    wait_called = []
-
-    def _capturing_wait(coord, timeout=None):
-        wait_called.append(timeout)
-
-    monkeypatch.setattr(SonosController, "_wait_until_stopped", staticmethod(_capturing_wait))
-
-    stub_controller.play_url(["Kitchen"], "http://example.com/clip.mp3", title="Test clip")
-
-    # Must have blocked.
-    assert len(wait_called) == 1, "play_url must block via _wait_until_stopped"
-    # Timeout must be the generous cap, not TTS_TIMEOUT_SECONDS (30).
-    assert wait_called[0] == controller_mod.PLAY_URL_RESUME_TIMEOUT_SECONDS
-
-    # Queue resumed at correct index.
-    assert speaker.play_from_queue_last_index == 2  # position 3 → index 2
-    # Seek called with the snapshot position.
-    assert speaker.seek_last == "0:01:30"
-
-
-def test_play_url_returns_post_resume_state(monkeypatch, stub_controller):
-    """play_url() must return _track_state(coord) AFTER resume (not the clip state).
-    Seek is also called with the snapshot position."""
-    speaker = _make_speaker_playing_queue(playlist_position="1")
     _wire_speaker(monkeypatch, stub_controller, speaker)
 
     result = stub_controller.play_url(["Kitchen"], "http://example.com/clip.mp3")
 
-    # After play_from_queue the fake sets transport to PLAYING.
     assert result["state"] == "PLAYING"
-    # The return dict has the standard fields.
-    assert "url" in result
-    assert "coordinator" in result
-    # Seek called with snapshot position.
+    assert result["url"] and result["coordinator"] == "Kitchen"
+    assert speaker.play_from_queue_last_index is None  # the clip is still on
+
+    _end_clip(stub_controller, speaker)
+
+    assert speaker.play_from_queue_last_index == 2  # position 3 → index 2
     assert speaker.seek_last == "0:01:30"
 
 
@@ -189,6 +181,7 @@ def test_play_file_inherits_resume(monkeypatch, tmp_path, stub_controller):
     )
 
     stub_controller.play_file(["Kitchen"], str(audio_file), title="file clip")
+    _end_clip(stub_controller, speaker)
 
     # Queue resume happened (inherits from play_url).
     assert speaker.play_from_queue_last_index == 0
@@ -237,55 +230,30 @@ def test_skip_guard_no_play_from_queue(
 
 
 def test_worker_session_active_skip_no_play_from_queue(monkeypatch, stub_controller):
-    """When a worker session is active for the named speaker, resume is skipped."""
-    import threading
-
+    """When a worker playlist is on the speaker, resume is skipped."""
     speaker = _make_speaker_playing_queue(playlist_position="1")
     _wire_speaker(monkeypatch, stub_controller, speaker)
-
-    # Inject a live-looking worker session for the speaker's UID.
-    from mcp_sonos.playlists import PlaybackSession
-
-    sess = PlaybackSession(
-        playlist_name="test",
-        speaker_uid=speaker.uid,
-        speaker_name=speaker.player_name,
+    stub_controller.activities.start(
+        "worker",
+        speaker.uid,
+        [speaker.uid],
+        stub_controller.activities.next_seq(),
+        speaker=speaker,
+        data=SimpleNamespace(current_item=None, started=None),
     )
-    # Give it a running (daemon) thread so has_active_session() returns True.
-    t = threading.Thread(target=lambda: None, daemon=True)
-    t.start()
-    t.join()  # let it finish — but we'll mark thread alive another way
 
-    # Instead, use a thread that blocks until stop_event.
-    import threading as _t
+    stub_controller.say(["Kitchen"], "worker session test")
 
-    barrier = _t.Event()
-
-    def _block():
-        barrier.wait(timeout=5.0)
-
-    live_thread = _t.Thread(target=_block, daemon=True)
-    live_thread.start()
-    sess.thread = live_thread
-    stub_controller.playlists._sessions[speaker.uid] = sess
-
-    try:
-        stub_controller.say(["Kitchen"], "worker session test")
-        assert speaker.play_from_queue_last_index is None, (
-            "should not resume when worker session is active"
-        )
-    finally:
-        barrier.set()
-        live_thread.join(timeout=2.0)
+    assert speaker.play_from_queue_last_index is None
 
 
 # ---------------------------------------------------------------------------
-# say("all") does NOT attempt resume
+# say("all") hands every playing coordinator its queue back
 # ---------------------------------------------------------------------------
 
 
-def test_say_all_no_resume(monkeypatch, stub_controller):
-    """say('all') goes through _say_all which does not use _with_queue_resume."""
+def test_say_all_resumes_each_speaker(monkeypatch, stub_controller):
+    """Each speaker that was playing as a coordinator continues, alone."""
     speakers = [
         SoCoFake(player_name="Kitchen", uid="RINCON_FAKE001"),
         SoCoFake(player_name="Patio", uid="RINCON_FAKE002"),
@@ -317,11 +285,8 @@ def test_say_all_no_resume(monkeypatch, stub_controller):
     result = stub_controller.say(["all"], "test all")
 
     assert result["spoken_on"] == "all"
-    # Neither speaker should have had play_from_queue called.
     for s in speakers:
-        assert s.play_from_queue_last_index is None, (
-            f"say('all') must not resume queue on {s.player_name}"
-        )
+        assert s.play_from_queue_last_index == 0, s.player_name
 
 
 # ---------------------------------------------------------------------------

@@ -3,7 +3,7 @@
 **Slug**: `music-library-playback`
 **Status**: active
 **Created**: 2026-12-23
-**Last Run**: 2026-12-23-21-04-50
+**Last Run**: 2026-12-24
 
 ## Intent
 Verifies that an album from a music folder, mixed with DJ segments, plays in order
@@ -32,7 +32,7 @@ speech to song.
 | 5 | Via SoCo, seek to 10 s before the end of the song. Keep polling until 10 s into the next song. | The position jumps to the requested point, the song ends by itself, and the second song starts. |
 | 6 | Call `playlist_next` once, then `playlist_status`. Read the speaker via SoCo. | The third song is playing, and the status names its title. |
 | 7 | While Kitchen plays, fetch the same song's URL with curl at a limited rate, and meanwhile fetch another item's URL normally. Send a HEAD request, and a GET for bytes 1000-1999. Request `/m/` and `/m/unknown.flac`. | The second fetch completes while the first is still running, with an audio content type. HEAD returns the size and no body, and the range returns 206 with exactly 1000 bytes. The last two return 404. Kitchen keeps playing. |
-| 8 | Call `playlist_stop`. In a parallel thread, call `play_file` on Kitchen with a library path from step 2, and after 10 s call `stop`. | Kitchen plays that song from `HOST_IP:8765`, then stops, and the call returns. |
+| 8 | Call `playlist_stop`. Call `play_file` on Kitchen with a library path from step 2, and after 10 s call `stop`. | `play_file` returns within a few seconds, while Kitchen plays that song from `HOST_IP:8765`. `stop` stops it. |
 | 9 | Call `playlist_stop`, delete `library-test`, and restore Kitchen's volume. | Kitchen is stopped, the playlist is gone, and the volume matches step 1. |
 
 ## Out of Scope

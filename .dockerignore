@@ -2,6 +2,7 @@
 # .git, .env, .mcp.json, secrets/ and certs/ can never end up in the image.
 *
 !pyproject.toml
+!requirements.lock
 !README.md
 !mcp_sonos
 **/__pycache__

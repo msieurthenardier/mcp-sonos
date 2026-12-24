@@ -433,7 +433,7 @@ def test_add_after_worker_exit_is_inert():
         thread.join(2.0)
         assert not thread.is_alive()
         mgr.add("p", text="late")
-        assert not mgr.has_active_session(sp.uid)
+        assert sp.uid not in mgr._sessions
         time.sleep(0.05)
         assert sp.uris() == [u(0)]
     finally:
