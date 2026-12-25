@@ -1,6 +1,6 @@
 # Sortie: Voice Descriptions
 
-**Status**: landed
+**Status**: completed
 
 ## Charter
 
