@@ -8,7 +8,7 @@ An MCP server (FastMCP) that exposes a Sonos household for local LAN
 control via SoCo's UPnP. It runs as an always-on service: Streamable HTTP
 with a required bearer token, packaged with Caddy (HTTPS) in Docker
 Compose. There is no stdio transport. Tools span discovery, transport, volume,
-grouping, TTS announcements, maintenance (reboot), live-radio streaming
+grouping, TTS announcements and their voices, maintenance (reboot), live-radio streaming
 (`play_stream`), web-page playlist extraction (`playlist_from_page`), a music
 library over read-only folders, and saved playlists. Designed to be
 driven by an agentic system, not a human CLI.
@@ -267,7 +267,7 @@ first. Public methods taking a name carry `@names_speaker`.
 
 ### Announcements
 
-`say` synthesizes, resolves names, joins `AnnouncementLine` (`_line.py`, a
+`say` checks its `voice`, synthesizes, resolves names, joins `AnnouncementLine` (`_line.py`, a
 pure leaf: overlapping tickets run in arrival order, `None` is `["all"]`, 8 at
 most) and waits up to `SAY_WAIT_SECONDS` for its own thread (`_announce`).
 A ticket covers every speaker a plan would touch, bystanders included, and is
@@ -555,7 +555,21 @@ native-queue engine (or worker fallback if coordinates unknown).
 ### Item kinds, voice items, and library items
 
 A `PlaylistItem` is a *track* (`url`) or a *voice* item (`text`);
-`to_dict()` reports `kind` ("track"/"voice") and, for voice, `text`.
+`to_dict()` reports `kind` ("track"/"voice") and, for voice, `text` and
+`voice` (the voice id it was made in).
+
+**Voices.** A spoken item's voice is its own `voice`, else the playlist's
+(set only by `create`), else the default, resolved in `_normalize_item`
+(before anything is synthesized) by the injected `resolve_voice`, and saved
+with the item, so a later `PIPER_VOICE` does not change it. Missing speech is
+made again in that voice (`ensure_speech`); a file that is there plays
+whatever became of the voice. Saved: `voice` on a spoken item and, when set,
+on a playlist (still version 1). An item without it was saved before 1.4.0. A
+non-string playlist `voice` is dropped and the file copied aside; an unknown
+id is kept, and refuses only new segments without a voice of their own.
+`_voices.resolve` judges a caller's voice by `check` and a saved playlist's by
+`canonical`, so a saved `piper:` voice stays usable. `say` resolves its
+`voice` before it synthesizes or joins the line.
 
 An add request names exactly one of `url`, `text`, `file` (a library path),
 or `album` (an `album_id`; expands in place into one track per song, each a
@@ -569,7 +583,7 @@ synthesis, then `register_file` for each song. Any failure leaves the
 playlist unchanged and names `items[i]`. Library songs have MCP-hosted URLs,
 so they run on the worker engine. A
 voice item is synthesized at add time (outside `self._lock`, via the
-injected `synthesize_voice`, the same Piper -> TTS cache -> audio-host-URL
+injected `synthesize_voice`, the same engine -> TTS cache -> audio-host-URL
 pipeline `say` uses) and stores the hosted URL, so routing needs no
 special case: a playlist with any voice item hits `any_mcp_hosted` and
 runs on the **worker engine** (advances only while the process runs, see
@@ -613,10 +627,14 @@ item at index 0.
 - `control_lock: Optional[ControlLock]` — the controller's control lock.
   A bare construction gets its own. `resolve_coordinator` may discover, so
   it is only ever called outside it.
-- `synthesize_voice: Optional[Callable[[str], str]]` — text -> hosted
-  URL for voice items. `SonosController` wires it to
+- `synthesize_voice: Optional[Callable[[str, Optional[str]], str]]` — text and
+  voice id -> hosted URL for voice items. `SonosController` wires it to
   `_synthesize_voice_url`. `None` → adding a voice item raises
   `PlaylistError`.
+- `resolve_voice: Optional[Callable[[Optional[str], Optional[str]], str]]` —
+  `(chosen, inherited)` -> voice id (`_voices.resolve`). `None` → a given
+  voice is refused and `synthesize_voice` gets `None`.
+- `ensure_speech(name, text, voice)` — make saved speech again.
 - `activities: Optional[ActivityRegistry]` — the controller's registry. A
   bare construction gets its own.
 - `sleep: Callable[[float], None]` — the wait between verification reads;
@@ -746,12 +764,37 @@ diverge during a `PLAYING` state, the worker exits cleanly. This is how the
 worker notices someone outside the service taking over; our own calls end its
 activity instead.
 
-**`mcp_sonos/tts.py`** — Piper voice loaded lazily, cached
-process-wide. Voice ONNX files (~60 MB) auto-download to
-`~/.cache/mcp-sonos/voices/` on first use. Output is WAV at 22050 Hz
-mono 16-bit — Sonos handles this fine. Cache key is
-`sha1(voice|length_scale|text)` so identical announcements don't
-re-synthesize.
+**`mcp_sonos/_voices.py`** (leaf: no `soco`, no engine) is the voice
+catalog: the 28 English Kokoro voices (`kokoro:<name>`, with the model
+author's grade) and the 904 `libritts_r` speakers (`libritts:<speaker>`, the
+dataset's id), read once at import from `libritts_speakers.json`,
+`[speaker id, gender]` **in the model's index order** (a test pins that order
+by a hash taken from the pinned `.onnx.json`). It also resolves
+`PIPER_VOICE` (`default_voice`: a catalog id, a Piper name, `piper:<name>`;
+unset is `libritts:3922`; judged by form only), parses `FAVORITE_VOICES`
+(once, at controller start) and pages `list_voices` (`search`, which never
+raises for a bad default). Two ways to check an id: `check` is for what a
+caller may choose (catalog, or the default when that is `piper:`), and
+`canonical` is for synthesis, which also remakes speech saved in any `piper:`
+voice. Do not name anything `voices/`: `.gitignore` excludes it.
+
+**`mcp_sonos/tts.py`** — `synthesize(text, cache_dir, voice=<id>)` is the one
+way speech is made (Piper or Kokoro; `voice=None` is the default). A file
+there under `name` is returned before the voice is looked at, so a bad
+default or an unknown id never silences saved audio. Cache key:
+`sha1(SOUND_VERSION|voice id|length_scale|text)`; raise `SOUND_VERSION` when
+an engine starts sounding different. Output is mono 16-bit WAV, 22050 Hz
+(Piper) or 24000 Hz (Kokoro). Models download on first use to
+`PIPER_DATA_DIR`; `PINNED_HASHES` is by file name, the `.json` included. A
+failure is a `DownloadError` with no cause, so `_reach.unreachable()` never
+takes it for a speaker. Engines load lazily (`kokoro_onnx` is imported only
+then) and stay loaded, Piper's per model. Locks: per model file (check and
+download), Piper loading, and one around all Kokoro synthesis (its voice file
+fails when two threads read it); none is held across a download but the
+file's own, none is `_speech.lock`, and none is taken under the control lock.
+Kokoro gets whole sentences in groups of about 300 characters with 0.25 s
+between them. Unit tests cannot download: `conftest.py` makes `tts.urlopen`
+raise and empties `PIPER_DATA_DIR`.
 
 ## Operating constraints (these will bite you)
 

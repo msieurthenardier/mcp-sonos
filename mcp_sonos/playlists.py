@@ -231,6 +231,8 @@ class PlaylistItem:
     file: Optional[str] = None
     # The file behind `url`, if it is speech.
     speech: Optional[str] = None
+    # The voice id a voice item was made with (none: saved before 1.4.0).
+    voice: Optional[str] = None
     id: str = field(default_factory=lambda: secrets.token_hex(8), compare=False)
 
     @property
@@ -241,6 +243,8 @@ class PlaylistItem:
         d = {"id": self.id, "kind": self.kind, "url": self.url, "title": self.title}
         if self.text is not None:
             d["text"] = self.text
+        if self.voice is not None:
+            d["voice"] = self.voice
         # Left out when empty, so other items' responses are unchanged.
         for key in ("artist", "album", "duration", "file"):
             value = getattr(self, key)
@@ -251,7 +255,7 @@ class PlaylistItem:
     def saved(self) -> dict:
         """What the state file keeps: a hosted URL is left to be rebuilt."""
         d = {"id": self.id, "kind": self.kind, "title": self.title}
-        for key in ("text", "speech", "file", "artist", "album", "duration"):
+        for key in ("text", "voice", "speech", "file", "artist", "album", "duration"):
             if getattr(self, key) is not None:
                 d[key] = getattr(self, key)
         if self.file is None and self.speech is None:
@@ -263,10 +267,13 @@ class PlaylistItem:
 class Playlist:
     name: str
     items: list[PlaylistItem] = field(default_factory=list)
+    # The voice of spoken items added without one of their own.
+    voice: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {
             "name": self.name,
+            **({"voice": self.voice} if self.voice is not None else {}),
             "count": len(self.items),
             "items": [it.to_dict() for it in self.items],
         }
@@ -351,11 +358,12 @@ def _loaded_item(raw: dict) -> PlaylistItem:
     """One saved item, its `url` still unset unless it is external. Raises on
     anything not as `saved()` writes it."""
     fields = {}
-    for key in ("id", "title", "text", "speech", "file", "artist", "album", "url"):
+    for key in ("id", "title", "text", "voice", "speech", "file", "artist", "album", "url"):
         value = raw.get(key)
         if value is not None and not isinstance(value, str):
             raise ValueError(f"{key} is not a string")
         fields[key] = value
+    fields["voice"] = fields["voice"] or None
     duration = raw.get("duration")
     if duration is not None and not isinstance(duration, (int, float)):
         raise ValueError("duration is not a number")
@@ -381,14 +389,15 @@ class PlaylistManager:
         host_ip: str = "",
         audio_port: int = 0,
         control_lock: Optional[ControlLock] = None,
-        synthesize_voice: Optional[Callable[[str], str]] = None,
+        synthesize_voice: Optional[Callable[[str, Optional[str]], str]] = None,
+        resolve_voice: Optional[Callable[[Optional[str], Optional[str]], str]] = None,
         library: Optional[MusicLibrary] = None,
         register_file: Optional[Callable[[Path], str]] = None,
         activities: Optional[ActivityRegistry] = None,
         sleep: Callable[[float], None] = time.sleep,
         audio: Optional[AudioHost] = None,
         store: Optional[Store] = None,
-        ensure_speech: Optional[Callable[[str, str], object]] = None,
+        ensure_speech: Optional[Callable[[str, str, Optional[str]], object]] = None,
         speech_limit_mb: Optional[int] = None,
         clock: Callable[[], float] = time.monotonic,
         wall: Callable[[], float] = time.time,
@@ -416,10 +425,16 @@ class PlaylistManager:
         `activities` is the controller's `ActivityRegistry`; `sleep` paces the
         `stop`/`pause` verification.
 
-        `synthesize_voice(text) -> hosted_url` synthesizes a voice item's
-        text to an MCP-hosted audio URL at add time. `None` (bare test
+        `synthesize_voice(text, voice_id) -> hosted_url` synthesizes a voice
+        item's text to an MCP-hosted audio URL at add time. `None` (bare test
         construction) makes adding a voice item a `PlaylistError`. It is
         always called outside `self._lock`.
+
+        `resolve_voice(chosen, inherited) -> voice_id` names the voice new
+        speech is made with: the caller's `chosen` one, else the playlist's
+        `inherited` one, else the default. It raises for a voice it does not
+        know. Without it a given voice is refused and `synthesize_voice` gets
+        None.
 
         `library` resolves `file` and `album` items and `register_file(path)
         -> hosted_url` serves their songs; without both, adding one is a
@@ -442,6 +457,7 @@ class PlaylistManager:
         self._library = library
         self._register_file = register_file
         self._synthesize_voice = synthesize_voice
+        self._resolve_voice = resolve_voice
         self._resolve_coordinator = resolve_coordinator
         self._host_ip = host_ip
         self._audio_port = audio_port
@@ -488,7 +504,13 @@ class PlaylistManager:
                 log.error("a saved playlist was skipped: %s", e)
                 complete = False
                 continue
-            pl = self._playlists[name] = Playlist(name=name)
+            voice = entry.get("voice")
+            if voice is not None and not isinstance(voice, str):
+                log.error("saved playlist %r: its voice was dropped: not a string", name)
+                complete = False
+                voice = None
+            # Whether it is a voice is judged when a segment needs it.
+            pl = self._playlists[name] = Playlist(name=name, voice=voice or None)
             for i, raw in enumerate(entry["items"]):
                 try:
                     item = _loaded_item(raw)
@@ -521,7 +543,11 @@ class PlaylistManager:
         with self._lock:
             return {
                 "playlists": [
-                    {"name": pl.name, "items": [it.saved() for it in pl.items]}
+                    {
+                        "name": pl.name,
+                        **({"voice": pl.voice} if pl.voice is not None else {}),
+                        "items": [it.saved() for it in pl.items],
+                    }
                     for pl in self._playlists.values()
                 ]
             }
@@ -557,7 +583,8 @@ class PlaylistManager:
         for item in items:
             missing = not self._available(item)  # may give the item its URL
             out.append({**item.to_dict(), **({"available": False} if missing else {})})
-        return {"name": pl.name, "count": len(out), "items": out}
+        voice = {"voice": pl.voice} if pl.voice is not None else {}
+        return {"name": pl.name, **voice, "count": len(out), "items": out}
 
     def _available(self, item: PlaylistItem) -> bool:
         """Whether the item's source is there now."""
@@ -583,7 +610,7 @@ class PlaylistManager:
             return self._available(item)
         if item.text is not None and self._ensure_speech is not None:
             try:
-                self._ensure_speech(item.speech, item.text)
+                self._ensure_speech(item.speech, item.text, item.voice)
             except Exception as e:
                 log.warning("cannot synthesize %r again: %s", item.title, e)
                 return False
@@ -868,8 +895,14 @@ class PlaylistManager:
 
     # ---- playlist CRUD -----------------------------------------------------
 
-    def create(self, name: str) -> Playlist:
+    def create(self, name: str, voice: Optional[str] = None) -> Playlist:
+        """Create an empty playlist. `voice` is what its spoken items are made
+        with unless they name their own."""
         name = self._validate_name(name)
+        if voice is not None and not isinstance(voice, str):
+            raise PlaylistError("voice must be a string")
+        chosen = (voice or "").strip()
+        voice = self._voice_for(chosen, None) if chosen else None
         with self._lock:
             if name in self._playlists:
                 raise PlaylistError(
@@ -878,7 +911,7 @@ class PlaylistManager:
                     "playlist_delete"
                 )
             self._check_room(name, 0, 0)
-            pl = Playlist(name=name)
+            pl = Playlist(name=name, voice=voice)
             self._playlists[name] = pl
         self._changed()
         return pl
@@ -907,14 +940,29 @@ class PlaylistManager:
         self._changed()
         return pl
 
+    def _voice_for(
+        self, chosen: str, inherited: Optional[str], where: str = ""
+    ) -> Optional[str]:
+        """The id of the voice to speak in (see `resolve_voice`)."""
+        if self._resolve_voice is None:
+            if chosen:
+                raise PlaylistError(f"{where}voices are unavailable: none are configured")
+            return None
+        try:
+            return self._resolve_voice(chosen or None, inherited)
+        except ValueError as e:
+            raise PlaylistError(f"{where}{e}") from e
+
     def _normalize_item(
-        self, raw: dict, *, where: str = ""
-    ) -> "PlaylistItem | tuple[str, str, Optional[str]]":
+        self, raw: dict, *, where: str = "", inherited: Optional[str] = None
+    ) -> "PlaylistItem | tuple":
         """Validate the shape of one add request. Returns a ready URL
-        `PlaylistItem`, or a pending `(source, value, title)` for a voice,
-        file, or album item. `where` is an error-message prefix (`items[i]: `).
+        `PlaylistItem`, or a pending `(source, value, title)` for a file or
+        album item and `("text", text, title, voice_id)` for a voice item.
+        `where` is an error-message prefix (`items[i]: `); `inherited` is the
+        playlist's voice.
         """
-        for label in (*_SOURCES, "title"):
+        for label in (*_SOURCES, "title", "voice"):
             val = raw.get(label)
             if val is not None and not isinstance(val, str):
                 raise PlaylistError(f"{where}{label} must be a string")
@@ -928,6 +976,9 @@ class PlaylistManager:
         if not given:
             raise PlaylistError(f"{where}needs a non-empty {_SOURCE_NAMES}")
         (source, value), = given.items()
+        voice = (raw.get("voice") or "").strip()
+        if voice and source != "text":
+            raise PlaylistError(f"{where}'voice' only goes with 'text'")
         if source == "url":
             url = value.strip()
             try:
@@ -955,7 +1006,7 @@ class PlaylistManager:
                 raise PlaylistError(
                     f"{where}voice items are unavailable: no speech synthesizer is configured"
                 )
-            return ("text", text, title)
+            return ("text", text, title, self._voice_for(voice, inherited, where))
         if self._library is None or self._register_file is None:
             raise PlaylistError(
                 f"{where}library items are unavailable: no music library is configured"
@@ -1018,16 +1069,20 @@ class PlaylistManager:
         for i, n in enumerate(resolved):
             if isinstance(n, PlaylistItem) or n[0] != "text":
                 continue
-            _, text, title = n
+            _, text, title, voice = n
             try:
-                url = self._synthesize_voice(text)
+                url = self._synthesize_voice(text, voice)
             except Exception as e:
                 raise PlaylistError(f"{wheres[i]}voice synthesis failed: {e}") from e
             speech = None
             if is_mcp_hosted(url, self._host_ip, self._audio_port):
                 speech = unquote(urlparse(url).path.lstrip("/"))
             voices[i] = PlaylistItem(
-                url=url, title=title or f"DJ: {text[:40]}", text=text, speech=speech
+                url=url,
+                title=title or f"DJ: {text[:40]}",
+                text=text,
+                speech=speech,
+                voice=voice,
             )
             self._measure(speech)
             kept.add(speech)
@@ -1077,20 +1132,29 @@ class PlaylistManager:
         title: Optional[str] = None,
         file: Optional[str] = None,
         album: Optional[str] = None,
+        voice: Optional[str] = None,
     ) -> Playlist:
         """Append a track (`url` or `file`), an `album`'s songs, or a voice
         item (`text`) — exactly one."""
         pl = self._get_playlist(self._validate_name(name))
-        raw = {"url": url, "text": text, "title": title, "file": file, "album": album}
-        return self._append(pl, [self._normalize_item(raw)], [""])
+        raw = {
+            "url": url,
+            "text": text,
+            "title": title,
+            "file": file,
+            "album": album,
+            "voice": voice,
+        }
+        return self._append(pl, [self._normalize_item(raw, inherited=pl.voice)], [""])
 
     def add_many(self, name: str, items: list[dict]) -> Playlist:
         """Bulk-add. Each dict has exactly one of `url` / `text` / `file` /
-        `album`; `title` is optional (not with `album`). Every item is checked
+        `album`; `title` is optional (not with `album`), `voice` only with
+        `text`. Every item is checked
         before anything is synthesized or registered; the playlist is
         unchanged if anything fails."""
         pl = self._get_playlist(self._validate_name(name))
-        return self._append(pl, *self._normalize_items(items))
+        return self._append(pl, *self._normalize_items(items, pl.voice))
 
     def replace(self, name: str, items: list[dict]) -> Playlist:
         """Set a playlist's whole contents in one step, creating it if absent.
@@ -1099,7 +1163,9 @@ class PlaylistManager:
         leaves the old contents (or no playlist), and two callers cannot
         interleave. A running worker sees the new items."""
         name = self._validate_name(name)
-        normalized, wheres = self._normalize_items(items)
+        with self._lock:
+            old = self._playlists.get(name)
+        normalized, wheres = self._normalize_items(items, old.voice if old else None)
         built = self._build_within_limits(name, normalized, wheres, replacing=True)
         with self._lock:
             self._check_commit(name, built)
@@ -1108,13 +1174,17 @@ class PlaylistManager:
         self._changed()
         return pl
 
-    def _normalize_items(self, items: list[dict]) -> tuple[list, list[str]]:
+    def _normalize_items(
+        self, items: list[dict], inherited: Optional[str]
+    ) -> tuple[list, list[str]]:
         normalized, wheres = [], []
         for i, raw in enumerate(items):
             if not isinstance(raw, dict):
                 raise PlaylistError(f"items[{i}] must be an object")
             wheres.append(f"items[{i}]: ")
-            normalized.append(self._normalize_item(raw, where=wheres[i]))
+            normalized.append(
+                self._normalize_item(raw, where=wheres[i], inherited=inherited)
+            )
         return normalized, wheres
 
     def remove(self, name: str, index: int) -> Playlist:

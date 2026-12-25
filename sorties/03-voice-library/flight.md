@@ -1,6 +1,6 @@
 # Sortie: Voice Library
 
-**Status**: ready
+**Status**: completed
 
 ## Charter
 
@@ -13,10 +13,10 @@ The current voice sounds unnatural. In a listening test (2026-12-23) the operato
 chose Piper `libritts_r` as the default and wanted the Kokoro voices available too.
 
 ### Success Criteria
-- [ ] `list_voices` can list and search all 28 English Kokoro voices and all 904 `libritts_r` speakers, and puts the voices named in `FAVORITE_VOICES` first, marked as favorites. With the setting empty, it works the same without any marked.
-- [ ] A voice can be set on a playlist, a single spoken segment, or `say`. The most specific one wins, and with none set `libritts_r` is heard.
-- [ ] A segment keeps its voice after a restart, even if its audio file has to be made again. Playlists saved before this change still load and play.
-- [ ] An unknown voice is refused with a clear error, and changes and downloads nothing.
+- [x] `list_voices` can list and search all 28 English Kokoro voices and all 904 `libritts_r` speakers, and puts the voices named in `FAVORITE_VOICES` first, marked as favorites. With the setting empty, it works the same without any marked.
+- [x] A voice can be set on a playlist, a single spoken segment, or `say`. The most specific one wins, and with none set `libritts_r` is heard.
+- [x] A segment keeps its voice after a restart, even if its audio file has to be made again. Playlists saved before this change still load and play.
+- [x] An unknown voice is refused with a clear error, and changes and downloads nothing.
 
 ### Constraints
 - Speech is made locally: no cloud service, API key or GPU. Internet is needed only to download models.
@@ -53,7 +53,7 @@ segment saves the voice it was made with. Target release: **1.4.0**.
 | Base image | `python:3.12-slim-bookworm` runs both with no system package added |
 | Dependencies | `kokoro-onnx` needs Python 3.10-3.13, and no PyTorch. New: `phonemizer`, `espeakng-loader`, and small helpers; `numpy` and `onnxruntime` are locked already, at the same versions |
 | Text with nothing to say | An empty text raises `ValueError`; `"..."` gives 0.3 s of sound |
-| Speaker labels | All 904 `libritts_r` speakers appear in the LibriSpeech speaker list: 432 female, 472 male. A few labels look doubtful |
+| Speaker labels | All 904 `libritts_r` speakers appear in the LibriSpeech speaker list: 432 female, 472 male (corrected in leg 1: 430 and 474). A few labels look doubtful |
 
 ### Design Decisions
 
@@ -139,13 +139,13 @@ segment saves the voice it was made with. Target release: **1.4.0**.
 - **Not observable by a program: whether it sounds right.** That is what the listening session is for. No behavior test is written: the only new thing speakers do is play another WAV.
 
 ### Prerequisites
-- [ ] Mission 05 Flight 3 has merged to `main`, and this branch is rebased on it
-- [ ] The plan is rechecked against the merged code. It was written against Flight 3's uncommitted files (2026-12-23), whose leg 5 was still open
+- [x] Mission 05 Flight 3 has merged to `main`, and this branch starts from it
+- [x] The plan is rechecked against the merged code (2026-12-24: it holds)
 - [x] Both engines work together in one process and on the service's base image (probed)
 - [x] All 904 speakers have a gender label (probed)
 - [x] Hashes recorded; the Piper model's matches the published one
 - [x] No new port, mount or volume, so no conflicts
-- [ ] About 0.5 GB of disk and 1 GB of memory free for the service when Kokoro is used
+- [x] About 0.5 GB of disk and 1 GB of memory free for the service when Kokoro is used
 
 ---
 
@@ -157,7 +157,7 @@ speech cache. `playlists.py` resolves segment, playlist and default, through an
 injected function so it still imports neither. The controller joins them, and
 `server.py` stays thin.
 
-Interfaces that change, with every caller updated in leg 1: `synthesize_voice(text)`
+Interfaces that change, with every caller updated in leg 2: `synthesize_voice(text)`
 and `ensure_speech(name, text)` gain the voice; `_normalize_item`'s pending text entry
 carries it; `PlaylistManager.create` takes it. `PlaylistItem`, `saved`, `_loaded_item`, `_snapshot`, `_load`, `to_dict` and `describe` carry it; `playing.json` uses the same item functions. Test fakes for synthesis and `_VoiceCache` follow, `conftest.py` clears `FAVORITE_VOICES`, and the `lang` description of `say` is corrected.
 
@@ -165,10 +165,11 @@ carries it; `PlaylistManager.create` takes it. `PlaylistItem`, `saved`, `_loaded
 
 > **Note:** These are tentative suggestions, not commitments. Legs are planned and created one at a time as the flight progresses. This list will evolve based on discoveries during implementation.
 
-- [ ] `voice-library` - All of DD-1 to DD-11: catalog, Kokoro, tools, saved voices, dependencies and both lock files, tests, README (settings, credits, agent prompt), `.env.example`, `compose.yaml`, CLAUDE.md, version 1.4.0
-- [ ] `hat-and-alignment` - Build the test stack, check restart and remade speech (DD-12), then a listening session on a real speaker: the default, several Kokoro voices, two DJs in one playlist, `say` with a voice. The operator picks `FAVORITE_VOICES` and may supply the descriptions in their own words
+- [x] `engines-and-catalog` - DD-1 to DD-5, DD-8, DD-9, DD-11: catalog, Kokoro, pinned downloads, `list_voices`, dependencies and both lock files, their settings and docs
+- [x] `voice-selection` - DD-6, DD-7, DD-10: voices on playlists, segments and `say`, saved; README, agent prompt, CLAUDE.md, version 1.4.0
+- [x] `hat-and-alignment` - Build the test stack, check restart and remade speech (DD-12), then a listening session on a real speaker: the default, several Kokoro voices, two DJs in one playlist, `say` with a voice. The operator picks `FAVORITE_VOICES` and may supply the descriptions in their own words. **Flown before the code review**, so what it changes is reviewed too
 
-One implementation leg: the voice id runs through every layer, and no step needs a decision midway.
+Split in two on 2026-12-24 (Mission 05 debrief): the real engines are proven in the image before anything saved depends on them.
 
 ---
 

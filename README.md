@@ -3,7 +3,8 @@
 MCP server for **local** Sonos control — no Sonos app, no cloud, just
 UPnP over your LAN. Built on [SoCo](https://github.com/SoCo/SoCo) and
 [FastMCP](https://github.com/jlowin/fastmcp). Offline neural TTS via
-[Piper](https://github.com/rhasspy/piper) for announcements.
+[Piper](https://github.com/rhasspy/piper) and
+[Kokoro](https://github.com/thewh1teagle/kokoro-onnx) for announcements.
 
 Designed to drop into an agentic system (Claude Code, custom agents,
 Home Assistant, anything that speaks MCP) so the agent can play your
@@ -26,6 +27,7 @@ MCP tools, grouped by area:
 | maintenance | `reboot` |
 | grouping | `group`, `ungroup`, `partymode`, `dissolve_all_groups` |
 | TTS | `say` (`speakers=["all"]` for synced broadcast across every speaker) |
+| voices | `list_voices` (see [Voices](#voices)) |
 | music library | `library_folders`, `library_albums`, `library_songs` (see [Music folders](#music-folders)) |
 | playlists | `playlist_create`, `playlist_delete`, `playlist_clear`, `playlist_add`, `playlist_add_many`, `playlist_from_page`, `playlist_remove`, `playlist_get`, `playlist_list`, `playlist_play`, `playlist_next`, `playlist_previous`, `playlist_stop`, `playlist_status` |
 
@@ -98,7 +100,7 @@ address of the machine running the stack.
   use it.
 - Inbound TCP 8443 and 8765 allowed from your LAN (see
   [Network requirements](#network-requirements)).
-- Internet access for the image build and the first voice download (~60 MB).
+- Internet access for the image build and the first voice download (~80 MB).
 
 ### 1. Get the code and create the token
 
@@ -266,6 +268,18 @@ That is the input to `playlist_add_many` (after `playlist_create`); then
 `library_songs` returns. `play_file` takes the same paths, or a container
 path: `/media/...` for `MEDIA_DIR`, `/media2/...` for `MEDIA_DIR_2`, and so on.
 
+### What changed in 1.4.0
+
+- **The default voice is new**: without `PIPER_VOICE`, speech is now in
+  `libritts:3922` instead of `en_US-lessac-medium`, and its model (79 MB) is
+  downloaded at first use. For the old voice set
+  `PIPER_VOICE=en_US-lessac-medium`.
+- Kokoro voices and the 904 `libritts` speakers, found with `list_voices`; a
+  playlist, a spoken segment and `say` take a `voice` (see [Voices](#voices)).
+  `FAVORITE_VOICES` puts your own first.
+- From source, Python 3.10 to 3.13 (not 3.14). Going back to 1.3.0 keeps the
+  playlists, but its next write drops their voices.
+
 ### What changed in 1.3.0
 
 - Playlists are saved, and one that was playing or paused is resumed after a
@@ -309,7 +323,7 @@ For development. The server is plain HTTP, listens on loopback only
 `.env`; export variables in your shell.
 
 ```bash
-uv venv --python 3.12 && source .venv/bin/activate
+uv venv --python 3.12 && source .venv/bin/activate   # 3.10 to 3.13; not 3.14
 uv pip sync requirements-dev.lock       # the image's versions, plus test tools
 uv pip install --no-deps -e .
 mkdir -p secrets && test -e secrets/token || (umask 077; openssl rand -hex 32 > secrets/token)
@@ -443,18 +457,43 @@ With Docker Compose, set these in `.env` next to `compose.yaml`; only
 | `AUDIO_PORT` | _(first free TCP port in 8000-8999)_ | Pin the audio server to a specific port in 8000-8999. Needed when your firewall rule allows only certain ports, as the [WSL2 rule](#wsl2-specifics) does (use 8766 from source); also gives stable logs. |
 | `AUDIO_MEDIA_ROOT` | _(unset — no library, `play_file` disabled)_ | From source: the music folders, one path or several separated by `:` (`;` on Windows). Compose sets it from `MEDIA_DIR*`. The library and `play_file` read only inside these folders: paths are resolved (symlinks followed) before the check, and only `.mp3`/`.wav`/`.flac`/`.m4a`/`.ogg` are accepted. See [Networking / topology limitations](#networking--topology-limitations) for what the audio host exposes. |
 | `PLAY_URL_RESUME_TIMEOUT_SECONDS` | `3600` | How long the background watcher waits for a `play_url`/`play_file` clip to end before it gives up returning to the native Sonos queue the clip interrupted. No call waits for this. |
-| `PIPER_VOICE` | `en_US-lessac-medium` | Any [Piper voice](https://huggingface.co/rhasspy/piper-voices). Format: `<lang>-<speaker>-<quality>`. Higher quality voices are larger; "medium" is a good balance (~60 MB). |
-| `PIPER_DATA_DIR` | `~/.cache/mcp-sonos/voices` | Where voice models are cached. Set this if you want the cache to persist somewhere specific (e.g., a shared volume across container restarts). |
+| `PIPER_VOICE` | `libritts:3922` | The default voice: a voice id from `list_voices` (`libritts:<speaker>`, `kokoro:<name>`), or any [Piper voice](https://huggingface.co/rhasspy/piper-voices) name `<lang>-<speaker>-<quality>`, with or without `piper:`. See [Voices](#voices). |
+| `FAVORITE_VOICES` | _(unset)_ | Comma-separated voice ids that `list_voices` lists first and marks as favorites. Read at startup. Unknown entries are logged and reported as `unknown_favorites`. |
+| `PIPER_DATA_DIR` | `~/.cache/mcp-sonos/voices` | Where voice models (both engines) are cached. Set this if you want the cache to persist somewhere specific (e.g., a shared volume across container restarts). |
 | `MCP_STATE_DIR` | _(unset — playlists kept in memory only)_ | Private folder for saved playlists (`playlists.json`), what is playing (`playing.json`) and the key behind song URLs (`secret`). Compose keeps it on the `state` volume. It must not be the speech folder or inside it. |
 | `SPEECH_DIR` | `mcp-sonos-audio` in the system temporary folder | Where synthesized speech is kept and served from. Compose keeps it on the `speech` volume. |
 | `SPEECH_CACHE_MB` | `500` | Size limit of synthesized speech, about 3 hours. Over it, the least recently used files are deleted, except speech in saved playlists and speech used in the last hour. Saved playlists may use at most this much; adding more is refused. |
 
-The default voice (`en_US-lessac-medium`) is pinned to a known SHA-256
-and verified on download and on the first use of an existing cached
-file each process; mismatches are quarantined as `<voice>.onnx.suspect`
-and raise. Non-default voices are trust-on-first-use — a `warning` log
-prints the observed hash so you can add it to `KNOWN_VOICE_HASHES` in
-`mcp_sonos/tts.py` to pin it.
+### Voices
+
+Speech is made on this machine by two engines. `list_voices` lists and
+searches them:
+
+- `kokoro:<name>`: the 28 English [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M)
+  voices, American and British, each with its author's quality grade. More
+  natural, and slower: about 3 s of speech per second of work on a desktop
+  CPU. The first use downloads about 354 MB, and the service then needs up
+  to about 1 GB of memory.
+- `libritts:<speaker>`: the 904 speakers of Piper's `libritts_r` model, by the
+  dataset's speaker id, described by the dataset's gender label only. They
+  share one 79 MB model. `libritts:3922` is the default.
+
+Models are downloaded on first use into `PIPER_DATA_DIR`. The default's,
+Kokoro's and `en_US-lessac-medium`'s are pinned to SHA-256 hashes, checked on
+download and on the first use of a cached file in each process. A mismatch is
+moved aside as `<file>.suspect` and the call fails. Other Piper voices are used
+unpinned: a `warning` log gives the hash, so you can add it to
+`PINNED_HASHES` in `mcp_sonos/tts.py`. A `PIPER_VOICE` that is not a voice id
+or a Piper name fails when something new is spoken; `list_voices` says why
+(`default_error`).
+
+**Choosing a voice.** `say`, `playlist_create`, and the spoken segments of
+`playlist_add` and `playlist_add_many` take `voice`, an id from
+`list_voices`. A segment's own voice beats its playlist's, which beats the
+default. A segment is saved with the voice it was made in, so changing
+`PIPER_VOICE` or restarting does not change it. A playlist's voice is set only
+when it is created. An unknown id is refused, and nothing is changed or
+downloaded.
 
 ### Picking values
 
@@ -612,13 +651,16 @@ Read these before you wire the server into an agent — they save real time.
 - **A playlist notices a stop made in the Sonos app** only if more than 5 s
   of the song were left; a song stopped in its last 5 s moves on to the next.
   A damaged file that ends early also ends the playlist.
-- **First `say` per process is slow (~2 s)**: Piper voice load + ONNX
-  Runtime init. Subsequent calls are ~30 ms (voice cached in memory
-  *and* content-hashed file cache, so identical text never re-synths).
+- **The first speech from an engine is slow**: its model loads (a couple of
+  seconds), after a download if it is not there yet. Then `libritts` takes
+  well under a second for a sentence, Kokoro a few seconds for a paragraph,
+  and identical text in the same voice is never made again (a file cache).
+  Kokoro makes one piece of speech at a time.
 - **Voice model download requires internet** on first use. After that,
   fully offline. Pre-warm with one `say` before going offline.
-- **Language ≠ accent ≠ voice.** "Spanish" via the default English voice
-  sounds bad. Change `PIPER_VOICE` to e.g. `es_ES-mls_10246-medium`.
+- **Language ≠ accent ≠ voice.** "Spanish" via an English voice sounds bad.
+  The catalog is English only; for another language set `PIPER_VOICE` to a
+  Piper voice, e.g. `es_ES-mls_10246-medium`.
 
 ### Networking / topology limitations
 
@@ -773,10 +815,15 @@ no Sonos cloud involved.
   LAN ~30-60s; re-run `refresh_speakers` before driving it again)
 - Grouping: `group(coordinator, [members])`, `ungroup`,
   `partymode(coordinator)`, `dissolve_all_groups`
-- Voice: `say(speakers[], text, volume?, detach?)` — `speakers` is either
+- Voice: `say(speakers[], text, volume?, detach?, voice?)` — `speakers` is either
   a list of one or more speaker names, or the single-item list `["all"]`
   for a synchronized announcement across every speaker (`"all"` cannot be
   combined with other names; `detach` is ignored for it)
+- Voices: `list_voices(query?, gender?, language?, engine?, favorites_only?,
+  limit?, offset?)` — the voices that can speak: the user's favorites first
+  (prefer them), then the default, the `kokoro:` voices by quality, and 904
+  `libritts:` speakers known only by gender. To let the user hear one, `say`
+  a short line with it as `voice`
 - Music library (the user's own music folders):
   `library_folders(refresh?)`, `library_albums(query?, artist?, genre?)`,
   `library_songs(query?, album_id?, artist?, genre?)`; all take `limit`
@@ -784,11 +831,13 @@ no Sonos cloud involved.
   `library_folders` returns `unreadable_total` (its paging covers unreadable
   files only)
 - Playlists (saved, named):
-  `playlist_create`, `playlist_add(name, url?, text?, title?, file?, album?)`
+  `playlist_create(name, voice?)`,
+  `playlist_add(name, url?, text?, title?, file?, album?, voice?)`
   (exactly one of `url`, `text`, `file`, or `album`; `file` is a song `path`,
   `album` an `album_id`, `text` a spoken DJ segment, max 1000 chars),
   `playlist_add_many(name, items[])` (each item
-  `{url|text|file|album, title?}`; no `title` with `album`),
+  `{url|text|file|album, title?, voice?}`; no `title` with `album`, `voice`
+  only with `text`),
   `playlist_from_page(name, page_url, limit?, offset?, shuffle?,
   speakers?, detach?)` — build a playlist from a web page's `.mp3` links,
   optionally starting playback in the same call (an existing playlist's
@@ -917,6 +966,14 @@ no Sonos cloud involved.
     `playlist_previous` follows play order, so from the song after a voice
     item it replays the voice item.
 
+    **Voices.** `voice` on `say`, `playlist_create` or a spoken item takes an
+    id from `list_voices`; leave it out for the default. An item's voice beats
+    the playlist's, so two DJs can share one playlist. `kokoro:` voices sound
+    more natural and are slower: keep `say` texts short, and add about 5
+    spoken items per call. The first use of an engine also downloads its
+    model. If an add takes longer than you can wait, it still finishes, and
+    its items appear all at once: check `playlist_get`, do not send it again.
+
 14. **The user's own music.** Look in the library before asking for a URL.
     Search with `library_albums` or `library_songs`; page with `offset` when
     `total` is larger than what you got. To play albums with DJ segments,
@@ -1004,7 +1061,8 @@ mcp_sonos/
 ├── _speech.py      # Speech folder size limit and deletion
 ├── _urls.py        # HTTP(S) URL validation
 ├── _extract.py     # Audio links from a web page
-└── tts.py          # Piper voice loading + content-hash cache
+├── _voices.py      # Voice catalog, ids, the default and favorites
+└── tts.py          # Piper and Kokoro, pinned model downloads, speech cache
 ```
 
 - `Dockerfile`, `compose.yaml`, and `caddy/Caddyfile` at the repo root
@@ -1021,7 +1079,7 @@ mcp_sonos/
 - `say()` runs each announcement on its own thread in a line
   (`_line.py`), then puts the music back. `play_url()` resumes a native queue
   from a background watcher. Seek failure falls back to start-of-track.
-- Piper voice loaded lazily on first `say()`, cached process-wide.
+- Speech engines and models load on first use and stay loaded.
 - TTS output cached by `(text, voice, length_scale)` hash — same
   announcement never re-synthesizes.
 
@@ -1047,6 +1105,12 @@ Hardening ideas for when this gets picked back up:
   library, still going strong against current S2 firmware.
 - [FastMCP](https://github.com/jlowin/fastmcp) — Pythonic MCP server.
 - [Piper](https://github.com/rhasspy/piper) — fast, local neural TTS.
+- [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) (Apache 2.0), run with
+  [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx). Voice grades are
+  the model author's.
+- [LibriSpeech](https://www.openslr.org/12) and
+  [LibriTTS-R](https://www.openslr.org/141) (CC BY 4.0): the data behind the
+  `libritts` voices and their speaker list.
 - [svrooij/sonos-api-docs](https://github.com/svrooij/sonos-api-docs)
   — the best raw Sonos UPnP protocol reference.
 

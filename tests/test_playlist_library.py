@@ -47,7 +47,7 @@ class Made:
         self.registered: list = []
         self.speaker = GatedFake(player_name="Kitchen", uid="RINCON_T1")
 
-        def synthesize(text):
+        def synthesize(text, voice):
             self.spoken.append(text)
             return VOICE_URL
 
@@ -216,7 +216,7 @@ def test_slow_rescan_waits_only_once(made):
 def test_synthesis_failure_registers_nothing(made):
     t = made()
 
-    def fail(text):
+    def fail(text, voice):
         raise RuntimeError("no voice")
 
     t.mgr._synthesize_voice = fail
