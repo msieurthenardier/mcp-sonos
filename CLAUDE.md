@@ -769,7 +769,13 @@ catalog: the 28 English Kokoro voices (`kokoro:<name>`, with the model
 author's grade) and the 904 `libritts_r` speakers (`libritts:<speaker>`, the
 dataset's id), read once at import from `libritts_speakers.json`,
 `[speaker id, gender]` **in the model's index order** (a test pins that order
-by a hash taken from the pinned `.onnx.json`). It also resolves
+by a hash taken from the pinned `.onnx.json`). Their `description` comes
+from `libritts_descriptions.json`, adapted from LibriTTS-P (CC BY 4.0,
+credited in the README): speaker id to `[words all three annotators chose,
+words two chose]`, each rarest first; 7 speakers have none. With a `query`,
+`search` puts `libritts` voices with more of its words in the first list
+ahead. The `list_voices` description names all the words (a test compares it
+with the data). It also resolves
 `PIPER_VOICE` (`default_voice`: a catalog id, a Piper name, `piper:<name>`;
 unset is `libritts:3922`; judged by form only), parses `FAVORITE_VOICES`
 (once, at controller start) and pages `list_voices` (`search`, which never

@@ -5,8 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import re
+import statistics
 import threading
 import wave
+from collections import Counter
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -20,6 +25,9 @@ from mcp_sonos.controller import SonosController
 # `speaker_id_map` of the pinned en_US-libritts_r-medium.onnx.json
 # (sorted(map, key=map.get)), not from libritts_speakers.json.
 SPEAKER_ORDER_SHA256 = "7d6006db8f717888997ae898fd34bb4e13948faa05ff482e2e24d11e26e14ef9"
+DESCRIPTIONS = json.loads(
+    (Path(_voices.__file__).parent / "libritts_descriptions.json").read_text(encoding="utf-8")
+)
 WAIT = 5
 
 
@@ -101,6 +109,76 @@ def test_a_bad_piper_voice(monkeypatch, value):
     assert not any("default" in v for v in result["voices"])
 
 
+# --- descriptions ------------------------------------------------------------
+
+
+def test_descriptions_data():
+    totals = Counter(w for parts in DESCRIPTIONS.values() for part in parts for w in part)
+    assert len(DESCRIPTIONS) == 897 and len(totals) == 44
+    assert (totals["adult-like"], totals["intellectual"], totals["calm"]) == (759, 687, 650)
+    assert totals["nasal"] == 1
+    sizes = [len(three) + len(two) for three, two in DESCRIPTIONS.values()]
+    assert (min(sizes), statistics.median(sizes), max(sizes)) == (6, 12, 19)
+    assert statistics.median(len(three) for three, _ in DESCRIPTIONS.values()) == 3
+    for parts in DESCRIPTIONS.values():
+        for part in parts:
+            assert part == sorted(part, key=lambda w: (totals[w], w))
+        assert len(set(parts[0] + parts[1])) == len(parts[0] + parts[1])
+    # Read off the three source files by hand.
+    expected = {
+        "3922": ("elegant feminine calm adult-like",
+                 "relaxed weak raspy modest sexy reassuring intellectual"),
+        "8699": ("feminine calm intellectual adult-like",
+                 "hard sharp sweet raspy elegant reassuring lively tensed"),
+        "4535": ("unique refreshing clear masculine adult-like",
+                 "bright sincere kind fluent lively tensed friendly intellectual"),
+    }
+    for speaker, (three, two) in expected.items():
+        assert DESCRIPTIONS[speaker] == [three.split(), two.split()]
+
+
+def test_descriptions_in_the_catalog(monkeypatch):
+    without = {v.name for v in of("libritts:") if v.description is None}
+    assert without == {"6032", "2074", "8097", "3546", "1734", "157", "4071"}
+    assert not any(v.description for v in of("kokoro:"))
+    assert _voices.CATALOG["libritts:3922"].description == (
+        "elegant, feminine, calm, adult-like, relaxed, weak, raspy, modest, sexy, "
+        "reassuring, intellectual"
+    )
+    monkeypatch.setenv("PIPER_VOICE", "en_US-lessac-medium")
+    result = _voices.search(limit=2000)
+    assert "description" not in result["voices"][0]
+    assert all("agreed" not in v for v in result["voices"])
+
+
+def test_search_by_sound_puts_the_most_agreed_first():
+    def agreed(voice_id):
+        three = DESCRIPTIONS[voice_id.removeprefix("libritts:")][0]
+        return ("calm" in three) + ("raspy" in three)
+
+    def index(voice_id):
+        return _voices.CATALOG[voice_id].speaker
+
+    result = _voices.search(query="CALM raspy", limit=200)
+    got = ids(result)
+    assert result["total"] == 101
+    assert got[0] == "libritts:3922"  # the default, though only one word is agreed
+    assert [agreed(i) for i in got[1:]] == [2] * 4 + [1] * (49 - (agreed(got[0]) == 1)) + [0] * 48
+    assert got[1:] == sorted(got[1:], key=lambda i: (-agreed(i), index(i)))
+
+    for query in ("calm, raspy", "calm,raspy"):
+        assert ids(_voices.search(query=query, limit=200)) == got
+
+    favorite = [i for i in got if agreed(i) == 0][-1]
+    assert ids(_voices.search([favorite], query="calm raspy"))[:2] == [favorite, "libritts:3922"]
+    only = _voices.search([favorite, "libritts:8699"], query="raspy", favorites_only=True)
+    assert ids(only) == [favorite, "libritts:8699"]
+
+    men = _voices.search(query="calm raspy", gender="male", engine="piper", limit=200)
+    assert 0 < men["total"] < 101 and {v["gender"] for v in men["voices"]} == {"male"}
+    assert _voices.search(query="calm", engine="kokoro")["total"] == 0
+
+
 # --- list_voices -------------------------------------------------------------
 
 
@@ -173,6 +251,22 @@ def test_favorites_skip_unknown_entries_and_repeats(caplog):
     assert unknown == ["nope", "piper:en_US-amy-medium"]
     assert "nope" in caplog.text
     assert _voices.search(favorites, unknown)["unknown_favorites"] == unknown
+
+
+def test_list_voices_names_every_descriptor(tmp_path):
+    mcp = FastMCP("t")
+    server.register_tools(mcp, SonosController(cache_dir=tmp_path))
+
+    async def go():
+        async with Client(mcp) as client:
+            return await client.list_tools()
+
+    text = next(t.description for t in asyncio.run(go()) if t.name == "list_voices")
+    listed = re.search(r"The words are:([^.]*)\.", text).group(1)
+    named = [w.strip() for w in listed.split(",")]
+    assert sorted(named) == sorted(
+        {w for parts in DESCRIPTIONS.values() for part in parts for w in part}
+    )
 
 
 def test_list_voices_through_the_tool(monkeypatch, tmp_path):
