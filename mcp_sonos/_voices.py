@@ -1,7 +1,9 @@
 """The voice catalog: which voices exist, and how one is named.
 
 A leaf: nothing from this package, no speech engine. Checking an id reads no
-file and no network (the speaker list is read once, at import).
+file and no network (the speaker list and descriptions are read once, at import).
+
+`libritts` descriptions are from LibriTTS-P (CC BY 4.0; see the README).
 
 Ids are `kokoro:<name>`, `libritts:<speaker>` (the dataset's own speaker id)
 and `piper:<voice name>`, which exists only for `PIPER_VOICE` and for speech
@@ -58,10 +60,16 @@ class Voice:
     grade: str | None = None
     description: str | None = None
     speaker: int | None = None  # index in the libritts model
+    # The description's words that all three annotators chose; only for sorting.
+    agreed: str = ""
 
     def to_dict(self) -> dict:
         fields = ("id", "engine", "name", "gender", "language", "grade", "description")
         return {f: getattr(self, f) for f in fields if getattr(self, f) is not None}
+
+
+def _data(name: str):
+    return json.loads((Path(__file__).parent / name).read_text(encoding="utf-8"))
 
 
 def _build() -> dict[str, Voice]:
@@ -77,9 +85,9 @@ def _build() -> dict[str, Voice]:
         for name, grade in _KOKORO.items()
     ]
     # [dataset speaker id, gender], in the model's index order.
-    speakers = json.loads(
-        (Path(__file__).parent / "libritts_speakers.json").read_text(encoding="utf-8")
-    )
+    speakers = _data("libritts_speakers.json")
+    # speaker id: [words all three annotators chose, words two chose].
+    words = _data("libritts_descriptions.json")
     voices += [
         Voice(
             id=f"libritts:{speaker}",
@@ -87,7 +95,9 @@ def _build() -> dict[str, Voice]:
             name=speaker,
             gender=_GENDERS[gender],
             language="en-US",
+            description=", ".join(w for part in words.get(speaker, ()) for w in part) or None,
             speaker=index,
+            agreed=" ".join(words.get(speaker, ((),))[0]),
         )
         for index, (speaker, gender) in enumerate(speakers)
     ]
@@ -217,7 +227,9 @@ def search(
     offset: int = 0,
 ) -> dict:
     """A page of voices: favorites as listed, the default, Kokoro by grade
-    then name, then libritts by index. Never raises for a bad `PIPER_VOICE`."""
+    then name, then libritts by index; with a `query`, the libritts voices
+    with more of its words among those all annotators chose come first. Never
+    raises for a bad `PIPER_VOICE`."""
     default, error = _current_default()
     known = dict(CATALOG)
     if not error and default not in known:
@@ -227,7 +239,8 @@ def search(
         key=lambda v: (GRADES.index(v.grade), v.name),
     )
     order = [*favorites, default, *(v.id for v in kokoro), *known]
-    words = _fold(query or "").split()
+    # Commas separate words too. Each once: a long query must stay cheap.
+    words = list(dict.fromkeys(_fold(query or "").replace(",", " ").split()))
     found = [
         voice
         for voice in (known[i] for i in dict.fromkeys(order) if i in known)
@@ -237,6 +250,17 @@ def search(
         and (engine is None or voice.engine == engine.lower())
         and _matches(voice, words)
     ]
+    first = {*favorites, default, *(v.id for v in kokoro)}
+
+    def rank(voice: Voice) -> tuple[bool, int]:
+        if voice.id in first:
+            return False, 0
+        agreed = _fold(voice.agreed)
+        return True, -sum(w in agreed for w in words)
+
+    # Stable: by index within equal counts, and all equal without a query.
+    # Only what matched is ranked, so words nothing has cost nothing here.
+    found.sort(key=rank)
     page = []
     for voice in found[offset : offset + limit]:
         entry = voice.to_dict()

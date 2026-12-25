@@ -413,8 +413,20 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
         The user's favorites (marked `favorite`) come first, then the default
         (marked `default`), the `kokoro:` voices by quality `grade`, and the
         904 `libritts:` speakers; `total` says how many match. Prefer
-        favorites. `libritts` speakers are described by gender only, so to
-        hear a voice, `say` a short line with it as `voice`.
+        favorites.
+
+        A `libritts` voice's `description` says how the recorded reader
+        sounded to listeners (7 have none). Search it with `query`; among
+        `libritts` voices, those where all three listeners chose more of your
+        words come first. Kokoro voices have no description, so searching by sound finds only
+        `libritts` ones. The words are: adult-like, bright, calm, clear, cool,
+        cute, dark, elegant, feminine, fluent, friendly, gender-neutral,
+        halting, hard, intellectual, intense, kind, light, lively, masculine,
+        mature, middle-aged, modest, muffled, nasal, old, powerful, raspy,
+        reassuring, refreshing, relaxed, sexy, sharp, sincere, soft, strict,
+        sweet, tensed, thick, thin, unique, weak, wild, young.
+
+        To hear a voice, `say` a short line with it as `voice`.
         `default_error` says why the configured default voice cannot be used,
         and `unknown_favorites` lists favorites that match no voice.
         """

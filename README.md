@@ -268,6 +268,11 @@ That is the input to `playlist_add_many` (after `playlist_create`); then
 `library_songs` returns. `play_file` takes the same paths, or a container
 path: `/media/...` for `MEDIA_DIR`, `/media2/...` for `MEDIA_DIR_2`, and so on.
 
+### What changed in 1.4.1
+
+- `libritts` voices have a `description` of how they sound, such as "calm,
+  raspy", and `list_voices` searches it (see [Voices](#voices)).
+
 ### What changed in 1.4.0
 
 - **The default voice is new**: without `PIPER_VOICE`, speech is now in
@@ -475,8 +480,9 @@ searches them:
   CPU. The first use downloads about 354 MB, and the service then needs up
   to about 1 GB of memory.
 - `libritts:<speaker>`: the 904 speakers of Piper's `libritts_r` model, by the
-  dataset's speaker id, described by the dataset's gender label only. They
-  share one 79 MB model. `libritts:3922` is the default.
+  dataset's speaker id. They share one 79 MB model. `libritts:3922` is the
+  default. Each has the dataset's gender label, and all but 7 a description of
+  how the reader sounds (see below).
 
 Models are downloaded on first use into `PIPER_DATA_DIR`. The default's,
 Kokoro's and `en_US-lessac-medium`'s are pinned to SHA-256 hashes, checked on
@@ -486,6 +492,14 @@ unpinned: a `warning` log gives the hash, so you can add it to
 `PINNED_HASHES` in `mcp_sonos/tts.py`. A `PIPER_VOICE` that is not a voice id
 or a Piper name fails when something new is spoken; `list_voices` says why
 (`default_error`).
+
+**Searching by sound.** A `libritts` voice's `description` holds the words
+that at least two of three listeners chose for the recorded reader (from
+LibriTTS-P, see [Acknowledgements](#acknowledgements)), so
+`list_voices(query="calm raspy")` finds the voices that have both. Matches on
+words all three chose come first. The words describe the recordings, not the
+synthesized speech itself, and the listeners can disagree with the dataset's
+gender label. Kokoro voices have no description.
 
 **Choosing a voice.** `say`, `playlist_create`, and the spoken segments of
 `playlist_add` and `playlist_add_many` take `voice`, an id from
@@ -822,8 +836,9 @@ no Sonos cloud involved.
 - Voices: `list_voices(query?, gender?, language?, engine?, favorites_only?,
   limit?, offset?)` — the voices that can speak: the user's favorites first
   (prefer them), then the default, the `kokoro:` voices by quality, and 904
-  `libritts:` speakers known only by gender. To let the user hear one, `say`
-  a short line with it as `voice`
+  `libritts:` speakers. All but 7 of those have a description of how they
+  sound, which `query` searches (for example "calm raspy"); `kokoro:` voices
+  have none. To let the user hear one, `say` a short line with it as `voice`
 - Music library (the user's own music folders):
   `library_folders(refresh?)`, `library_albums(query?, artist?, genre?)`,
   `library_songs(query?, album_id?, artist?, genre?)`; all take `limit`
@@ -1062,6 +1077,7 @@ mcp_sonos/
 ├── _urls.py        # HTTP(S) URL validation
 ├── _extract.py     # Audio links from a web page
 ├── _voices.py      # Voice catalog, ids, the default and favorites
+├── libritts_*.json # The libritts speakers and their descriptions
 └── tts.py          # Piper and Kokoro, pinned model downloads, speech cache
 ```
 
@@ -1111,9 +1127,19 @@ Hardening ideas for when this gets picked back up:
 - [LibriSpeech](https://www.openslr.org/12) and
   [LibriTTS-R](https://www.openslr.org/141) (CC BY 4.0): the data behind the
   `libritts` voices and their speaker list.
+- [LibriTTS-P](https://github.com/line/LibriTTS-P) by Masaya Kawamura,
+  Ryuichi Yamamoto, Yuma Shirahata, Takuya Hasumi and Kentaro Tachibana
+  ([paper](https://arxiv.org/abs/2406.07969),
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)): the source of the
+  `libritts` voice descriptions. Changes made to its speaker annotations:
+  "slightly" and "very" dropped; words that fewer than two of the three
+  annotators chose dropped; limited to the model's speakers; the rest merged
+  and reordered into one description per speaker.
 - [svrooij/sonos-api-docs](https://github.com/svrooij/sonos-api-docs)
   — the best raw Sonos UPnP protocol reference.
 
 ## License
 
-MIT.
+MIT, except `mcp_sonos/libritts_descriptions.json`, which is adapted from
+LibriTTS-P and licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+(see [Acknowledgements](#acknowledgements)).

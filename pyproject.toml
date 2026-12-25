@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "MCP server for local Sonos control over WiFi (UPnP via SoCo) with offline TTS announcements via Piper and Kokoro."
 readme = "README.md"
 requires-python = ">=3.10,<3.14"  # kokoro-onnx has no newer
-license = { text = "MIT" }
+license = { text = "MIT AND CC-BY-4.0" }
 authors = [
     { name = "msieurthenardier" },
 ]
