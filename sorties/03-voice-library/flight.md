@@ -1,6 +1,6 @@
 # Sortie: Voice Library
 
-**Status**: landed
+**Status**: completed
 
 ## Charter
 
@@ -13,10 +13,10 @@ The current voice sounds unnatural. In a listening test (2026-12-23) the operato
 chose Piper `libritts_r` as the default and wanted the Kokoro voices available too.
 
 ### Success Criteria
-- [ ] `list_voices` can list and search all 28 English Kokoro voices and all 904 `libritts_r` speakers, and puts the voices named in `FAVORITE_VOICES` first, marked as favorites. With the setting empty, it works the same without any marked.
-- [ ] A voice can be set on a playlist, a single spoken segment, or `say`. The most specific one wins, and with none set `libritts_r` is heard.
-- [ ] A segment keeps its voice after a restart, even if its audio file has to be made again. Playlists saved before this change still load and play.
-- [ ] An unknown voice is refused with a clear error, and changes and downloads nothing.
+- [x] `list_voices` can list and search all 28 English Kokoro voices and all 904 `libritts_r` speakers, and puts the voices named in `FAVORITE_VOICES` first, marked as favorites. With the setting empty, it works the same without any marked.
+- [x] A voice can be set on a playlist, a single spoken segment, or `say`. The most specific one wins, and with none set `libritts_r` is heard.
+- [x] A segment keeps its voice after a restart, even if its audio file has to be made again. Playlists saved before this change still load and play.
+- [x] An unknown voice is refused with a clear error, and changes and downloads nothing.
 
 ### Constraints
 - Speech is made locally: no cloud service, API key or GPU. Internet is needed only to download models.
