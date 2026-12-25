@@ -9,7 +9,7 @@ Or import `mcp` and run programmatically.
 
 from __future__ import annotations
 
-from typing import Annotated, Awaitable, Callable
+from typing import Annotated, Awaitable, Callable, Literal
 
 from fastmcp import FastMCP
 from pydantic import AfterValidator, Field
@@ -374,10 +374,11 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
                 ),
             ),
         ],
-        text: Annotated[str, Field(description="What to say. Plain text; synthesized via Piper neural TTS.")],
+        text: Annotated[str, Field(description="What to say. Plain text; synthesized locally by neural TTS.")],
         volume: Annotated[int | None, Field(ge=0, le=100, description="Optional volume for the announcement (applied to every speaker that ends up playing). A speaker whose music comes back returns to its previous volume.")] = None,
-        lang: Annotated[str, Field(description="Deprecated. Ignored. Voice selection is set process-wide via the PIPER_VOICE env var.")] = "en",
+        lang: Annotated[str, Field(description="Deprecated. Ignored: the language is the voice's. Use `voice`.")] = "en",
         detach: DetachFlag = True,
+        voice: Annotated[str | None, Field(description="A voice id from `list_voices` to speak in. Default: the configured default voice. With a `kokoro:` voice keep the text short: the speech is made before it is announced (up to about 20 s for a long text, more on the first use, which downloads the model), and a `stop` sent in that time does not cancel it.")] = None,
     ) -> dict:
         """Speak text on a target set of speakers, or on ['all'] for a synced whole-house broadcast.
 
@@ -391,7 +392,41 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
         `interrupted: true` means a `stop`, `pause`, newer music or a
         grouping call cut it off.
         """
-        return controller.say(speakers, text, volume=volume, lang=lang, detach=detach)
+        return controller.say(
+            speakers, text, volume=volume, lang=lang, detach=detach, voice=voice
+        )
+
+    # ---- voices -------------------------------------------------------------
+
+    @mcp.tool
+    def list_voices(
+        query: Annotated[str | None, Field(description="Words that must all appear in a voice's id, name, gender, language or description; case and accents are ignored. 'male' and 'female' match the gender exactly.")] = None,
+        gender: Annotated[Literal["female", "male"] | None, Field(description="Only this gender (for libritts speakers, the dataset's label).")] = None,
+        language: Annotated[Literal["en-US", "en-GB"] | None, Field(description="Only American or British English.")] = None,
+        engine: Annotated[Literal["kokoro", "piper"] | None, Field(description="Only this speech engine. libritts voices are piper.")] = None,
+        favorites_only: Annotated[bool, Field(description="Only the user's favorite voices.")] = False,
+        limit: Annotated[int, Field(ge=1, le=200, description="Most results to return. Default 30.")] = 30,
+        offset: PageOffset = 0,
+    ) -> dict:
+        """List and search the voices that can speak, all made on this machine.
+
+        The user's favorites (marked `favorite`) come first, then the default
+        (marked `default`), the `kokoro:` voices by quality `grade`, and the
+        904 `libritts:` speakers; `total` says how many match. Prefer
+        favorites. `libritts` speakers are described by gender only, so to
+        hear a voice, `say` a short line with it as `voice`.
+        `default_error` says why the configured default voice cannot be used,
+        and `unknown_favorites` lists favorites that match no voice.
+        """
+        return controller.list_voices(
+            query,
+            gender,
+            language,
+            engine,
+            favorites_only,
+            limit=limit,
+            offset=offset,
+        )
 
     # ---- music library ------------------------------------------------------
 
@@ -454,10 +489,13 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
     # pick up appends.
 
     @mcp.tool
-    def playlist_create(name: PlaylistName) -> dict:
+    def playlist_create(
+        name: PlaylistName,
+        voice: Annotated[str | None, Field(description="A voice id from `list_voices` for this playlist's spoken segments that name none of their own. Can only be set here.")] = None,
+    ) -> dict:
         """Create a new empty playlist. Errors if the name already exists, or if
         there are already 200."""
-        return controller.playlists.respond(controller.playlists.create(name))
+        return controller.playlists.respond(controller.playlists.create(name, voice))
 
     @mcp.tool
     def playlist_delete(name: PlaylistName) -> dict:
@@ -491,14 +529,22 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
         title: Annotated[str | None, Field(description="Optional display title for the Sonos UI and `now_playing`. Voice items default to 'DJ: <first 40 chars>', songs to their title tag. Not allowed with `album`.")] = None,
         file: Annotated[str | None, Field(description="A song from the music library: the `path` from `library_songs`.")] = None,
         album: Annotated[str | None, Field(description="A whole album: the `album_id` from `library_albums`. Its songs are added in disc and track order.")] = None,
+        voice: Annotated[str | None, Field(description="Only with `text`: the voice id (from `list_voices`) for this segment. Default: the playlist's voice, else the configured default.")] = None,
     ) -> dict:
         """Append to a playlist: a track (`url` or `file`), a whole `album`, or a spoken segment (`text`).
 
         A playlist holds at most 2,000 items and all of them 20,000; the speech
         saved playlists use is limited too. Going over changes nothing.
+
+        A spoken segment keeps the voice it was made with, and is made before
+        this returns (a `kokoro:` voice takes seconds, and its first use
+        downloads the model, 354 MB). If you stop waiting, the call still
+        finishes: check `playlist_get` later rather than sending it again.
         """
         return controller.playlists.respond(
-            controller.playlists.add(name, url, text=text, title=title, file=file, album=album)
+            controller.playlists.add(
+                name, url, text=text, title=title, file=file, album=album, voice=voice
+            )
         )
 
     @mcp.tool
@@ -512,7 +558,9 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
                     "'file' (a library song's path), 'album' (an album_id; adds "
                     "all its songs in order), or 'text' (a spoken voice segment, "
                     f"max {MAX_VOICE_TEXT_CHARS} chars, synthesized now); 'title' "
-                    "is optional and not allowed with 'album'. Order is "
+                    "is optional and not allowed with 'album'; 'voice' (a voice "
+                    "id from list_voices) goes only with 'text' and defaults to "
+                    "the playlist's voice, else the configured default. Order is "
                     "preserved, so one call can build voice, album, voice, song. "
                     f"One call adds at most {MAX_SONGS_PER_ADD} songs, and nothing "
                     "is added if any item is invalid. Voice and library items "
@@ -523,7 +571,14 @@ def register_tools(mcp: FastMCP, controller: SonosController) -> None:
         ],
     ) -> dict:
         """Append many items (tracks, albums, and/or voice segments) to a playlist
-        in one call. The same limits as `playlist_add` apply."""
+        in one call. The same limits as `playlist_add` apply.
+
+        All speech is made before this returns. With `kokoro:` voices send
+        about 5 spoken segments per call (ten take about 40 s, and the first
+        use also downloads the model, 354 MB). If you stop waiting, the call
+        still finishes and its items appear all at once at the end: wait, then
+        check `playlist_get`, and do not send it again.
+        """
         # Scheme validation up front so the MCP response carries a clean
         # per-index error before we even reach the controller. Everything
         # else (exactly-one-of, types, caps) is enforced by

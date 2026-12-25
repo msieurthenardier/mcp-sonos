@@ -96,7 +96,7 @@ def make(speaker=None, *, synth=True, host=True):
     speaker = speaker or GatedFake(player_name="Kitchen", uid="RINCON_T1")
     calls: list[str] = []
 
-    def synthesize(text: str) -> str:
+    def synthesize(text: str, voice: str | None) -> str:
         calls.append(text)
         return VOICE_URL
 
@@ -233,7 +233,7 @@ def test_synthesis_failure_wrapped_and_playlist_unchanged():
     speaker = GatedFake()
     boom = RuntimeError("piper exploded")
 
-    def synth(text):
+    def synth(text, voice):
         if text == "bad":
             raise boom
         return VOICE_URL
@@ -251,7 +251,7 @@ def test_synthesis_runs_outside_lock():
     speaker = GatedFake()
     seen = []
 
-    def synth(text):
+    def synth(text, voice):
         seen.append(mgr._lock.locked())
         return VOICE_URL
 

@@ -5,7 +5,7 @@ from mcp_sonos.server import mcp
 
 
 def test_package_version() -> None:
-    assert mcp_sonos.__version__ == "1.3.0"
+    assert mcp_sonos.__version__ == "1.4.0"
 
 
 def test_mcp_version_matches_package() -> None:

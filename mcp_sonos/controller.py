@@ -25,7 +25,7 @@ from urllib.parse import unquote
 from soco import SoCo
 from soco import config as soco_config
 
-from . import _health, _speech
+from . import _health, _speech, _voices
 from . import speakers as sp
 from . import targeting
 from ._activity import (
@@ -362,6 +362,9 @@ class SonosController:
             )
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.speech_limit_mb = _speech.limit_mb(os.environ)
+        self._favorite_voices, self._unknown_favorites = _voices.parse_favorites(
+            os.environ.get("FAVORITE_VOICES", "")
+        )
         self._host_ip = sp.lan_host_ip()
         # Folder settings are parsed now and checked when used. No scan starts
         # here: `server.main()` calls `library.start()`.
@@ -398,6 +401,7 @@ class SonosController:
             activities=self.activities,
             sleep=lambda seconds: self._sleep(seconds),
             synthesize_voice=self._synthesize_voice_url,
+            resolve_voice=_voices.resolve,
             library=self.library,
             register_file=self.audio.register,
             audio=self.audio,
@@ -433,15 +437,15 @@ class SonosController:
     def _find_speaker(self, uid: str) -> SoCo | None:
         return next((s for s in self._speakers_fresh() if s.uid == uid), None)
 
-    def _synthesize_voice_url(self, text: str) -> str:
+    def _synthesize_voice_url(self, text: str, voice: str | None) -> str:
         """Playlist voice-item synthesizer: same pipeline `say` uses
-        (Piper -> TTS cache -> audio host URL). `synthesize` is looked up as
+        (speech engine -> TTS cache -> audio host URL). `synthesize` is looked up as
         a module global at call time so tests can patch it."""
-        return self.audio.url_for(self._synthesize(text).name)
+        return self.audio.url_for(self._synthesize(text, voice=voice).name)
 
-    def _ensure_speech(self, name: str, text: str) -> None:
-        """Make saved speech again if its file is gone."""
-        self._synthesize(text, name=name)
+    def _ensure_speech(self, name: str, text: str, voice: str | None) -> None:
+        """Make saved speech again, in its own voice, if its file is gone."""
+        self._synthesize(text, name=name, voice=voice)
 
     def _synthesize(self, text: str, **options) -> Path:
         """`tts.synthesize` into the speech folder, then keep it within bounds."""
@@ -470,6 +474,32 @@ class SonosController:
         if not await _health.audio_answers(self.audio.port):
             return "the audio host does not answer"
         return None
+
+    # ---- voices -------------------------------------------------------------
+
+    def list_voices(
+        self,
+        query: str | None = None,
+        gender: str | None = None,
+        language: str | None = None,
+        engine: str | None = None,
+        favorites_only: bool = False,
+        *,
+        limit: int = 30,
+        offset: int = 0,
+    ) -> dict:
+        """A page of the voice catalog, favorites (`FAVORITE_VOICES`) first."""
+        return _voices.search(
+            self._favorite_voices,
+            self._unknown_favorites,
+            query=query,
+            gender=gender,
+            language=language,
+            engine=engine,
+            favorites_only=favorites_only,
+            limit=limit,
+            offset=offset,
+        )
 
     # ---- music library ------------------------------------------------------
 
@@ -2013,6 +2043,7 @@ class SonosController:
         volume: int | None = None,
         lang: str = "en",
         detach: bool = True,
+        voice: str | None = None,
     ) -> dict:
         """Speak `text` on a target set of speakers, or on ["all"] for a
         synchronized whole-house broadcast, then give the speakers back to
@@ -2026,6 +2057,9 @@ class SonosController:
         broadcast is already whole-house. `speakers=["all"]` mixed with any
         other name raises `ValueError`; `"all"` is not accepted by any
         other audio tool.
+
+        `voice` is a voice id from `list_voices`; without one the default
+        speaks. An unknown one is refused before anything happens.
 
         Overlapping announcements wait in line, in arrival order; the line
         holds 8 and the next raises `LineFull`. Each runs on its own thread,
@@ -2044,8 +2078,10 @@ class SonosController:
                 "'all' cannot be combined with other speaker names; call "
                 "say(['all'], ...) alone for a whole-house announcement."
             )
+        chosen = (voice or "").strip()
+        voice_id = _voices.resolve(chosen, None) if chosen else None
         self._line.check_room()
-        path = self._synthesize(text, lang=lang)
+        path = self._synthesize(text, lang=lang, voice=voice_id)
         url = self.audio.url_for(path.name)
 
         targets = None

@@ -24,9 +24,31 @@ os.environ.setdefault("HOST_IP", "127.0.0.1")
 
 # Never index the developer's own music folders from a test, nor touch saved
 # state or speech.
-_CLEARED = ("AUDIO_MEDIA_ROOT", "MCP_STATE_DIR", "SPEECH_DIR", "PIPER_VOICE")
+_CLEARED = (
+    "AUDIO_MEDIA_ROOT",
+    "MCP_STATE_DIR",
+    "SPEECH_DIR",
+    "PIPER_VOICE",
+    "FAVORITE_VOICES",
+)
 for _name in [n for n in os.environ if n in _CLEARED or n.startswith("MEDIA_DIR")]:
     del os.environ[_name]
+
+
+@pytest.fixture(autouse=True)
+def _no_model_downloads(monkeypatch, tmp_path_factory):
+    """No test downloads a model, nor sees one the developer has: an empty
+    model folder, nothing loaded, and a download that cannot open a URL."""
+    from mcp_sonos import tts
+
+    def refuse(url, *args, **kwargs):
+        raise AssertionError(f"a test tried to download {url}")
+
+    monkeypatch.setenv("PIPER_DATA_DIR", str(tmp_path_factory.mktemp("models")))
+    monkeypatch.setattr(tts, "urlopen", refuse)
+    monkeypatch.setattr(tts, "_verified", set())
+    monkeypatch.setattr(tts._VoiceCache, "_voices", {})
+    monkeypatch.setattr(tts, "_kokoro", None)
 
 
 @pytest.fixture(autouse=True)

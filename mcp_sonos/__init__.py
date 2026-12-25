@@ -1,6 +1,6 @@
 """Sonos MCP server — local control over WiFi via UPnP/SoCo."""
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 from .controller import SonosController
 
